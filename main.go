@@ -58,6 +58,8 @@ type Scene struct {
 }
 
 // Motor readout groups (selectors use flybrain's "a&b" = a AND b).
+// Override any of them with -group name=selector; the connectome, not the
+// literature, decides which neurons a given stimulus actually reaches.
 var groups = [][2]string{
 	{"turnL", "DNa02&left"},
 	{"turnR", "DNa02&right"},
@@ -108,6 +110,8 @@ func main() {
 	hold := flag.Float64("hold", 250, "once escaping or backing up, keep doing it for this long, ms (actions are ballistic, not re-decided every window)")
 	adaptTau := flag.Float64("adapt-tau", 400, "sensory adaptation time constant, ms (0 = no adaptation)")
 	adaptTonic := flag.Float64("adapt-tonic", 0.2, "fraction of a steady stimulus that survives adaptation")
+	var regroup multi
+	flag.Var(&regroup, "group", "name=selector, override or add a motor readout group (repeatable)")
 	logTick := flag.Bool("log", false, "print each tick: time, position, motor counts, non-zero senses")
 	flag.Parse()
 
@@ -117,6 +121,22 @@ func main() {
 		loomGain: *loomGain, lightGain: *lightGain,
 		thEat: *thEat, thBack: *thBack, thFlee: *thFlee, holdMs: *hold,
 		adaptTau: *adaptTau, adaptTonic: *adaptTonic, logTick: *logTick}
+	for _, g := range regroup {
+		k := strings.Index(g, "=")
+		if k < 1 {
+			log.Fatalf("-group wants name=selector, got %q", g)
+		}
+		name, sel, found := g[:k], g[k+1:], false
+		for i := range groups {
+			if groups[i][0] == name {
+				groups[i][1], found = sel, true
+			}
+		}
+		if !found {
+			groups = append(groups, [2]string{name, sel})
+		}
+	}
+
 	w.sc = defaultScene()
 	if f, err := os.ReadFile(*scenePath); err == nil {
 		if err := json.Unmarshal(f, &w.sc); err != nil {
@@ -205,6 +225,11 @@ func main() {
 	log.Fatal(http.ListenAndServe(*addr, nil))
 }
 
+type multi []string
+
+func (m *multi) String() string     { return strings.Join(*m, ",") }
+func (m *multi) Set(s string) error { *m = append(*m, s); return nil }
+
 func findBrain() string {
 	if exe, err := os.Executable(); err == nil {
 		if exe, err = filepath.EvalSymlinks(exe); err == nil {
@@ -255,13 +280,19 @@ func (w *World) tick(dt float64) {
 	m, fl := w.motor, &w.fly
 
 	// --- body: motor counts -> movement ---
+	// Escaping and backing up are both urgent and can fire at once; whichever
+	// group is further past its own threshold wins, rather than a fixed priority.
 	v := 1.0 // flies walk by default
 	w.holdLeft -= dt * 1000
+	flee := float64(m["flee"]) / float64(max(1, w.thFlee))
+	back := float64(m["back"]) / float64(max(1, w.thBack))
 	switch {
-	case m["flee"] >= w.thFlee:
-		v, w.holdV, w.holdLeft = 3, 3, w.holdMs // escape: ballistic, hold it
-	case m["back"] >= w.thBack:
-		v, w.holdV, w.holdLeft = -1, -1, w.holdMs
+	case flee >= 1 || back >= 1:
+		v = 3 // escape: ballistic, hold it
+		if back > flee {
+			v = -1
+		}
+		w.holdV, w.holdLeft = v, w.holdMs
 	case w.holdLeft > 0:
 		v = w.holdV
 	case m["eat"] >= w.thEat:
