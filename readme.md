@@ -1,6 +1,6 @@
 # flyworld
 
-A 2D arena for [flybrain](https://github.com/naus3a/flybrain), the simulated fruit fly brain, with a live browser editor. Go standard library + one plain HTML page, no dependencies.
+A 2D arena for [flybrain](../flybrain), the simulated fruit fly brain, with a live browser editor. Go standard library + one plain HTML page, no dependencies.
 
 ## Requirements
 
@@ -45,6 +45,18 @@ Scenes are JSON (`-scene`, default `scene.json`), plain enough to diff in git.
 | Standing on sugar | `sugar/water` 100 Hz + `PAM` 50 Hz | The PAM part stands in for the gut's reward signal, which the model lacks |
 | Standing on bitter | `bitter` 100 Hz | Drives punishment dopamine by itself |
 
+### Sensory adaptation
+
+Real receptor neurons report *change*, not absolute level: walk into a lit room and the ocelli fall quiet within a second. Without this, a fly sitting still in steady light drives its eye at full rate forever, which is both wrong and expensive.
+
+Each sense keeps a baseline that chases the raw stimulus with time constant `-adapt-tau`. What reaches the brain is `raw − (1 − tonic) × baseline`, floored at zero. A step gives the full transient, decaying to `-adapt-tonic` of itself; a stimulus that goes away takes the output to zero and then recovers sensitivity as the baseline decays.
+
+Measured with a motionless fly facing a steady lamp: `ocellar&left` 77 → 24 Hz over 800 ms, settling at 15 Hz (0.2 × 77). Turn the fly away and it goes to 0; turn back and the full transient returns.
+
+`LPLC2` and `HS` are exempt — they are already change detectors, and adapting them would differentiate twice. `PAM` is exempt because it is our reward injection, not a sense.
+
+**On speed:** cost tracks how many neurons are awake, and a neuron with any stimulation rate at all stays awake. So adapting to a tonic floor only buys what the quieter downstream saves (about 25% on a test brain), while adapting all the way to zero is free — a fly in an unchanging world stops costing anything. `-adapt-tonic 0` makes every sense a pure change detector and is the setting to try if you need the speed.
+
 ### What the brain does to the body
 
 Walks forward by default at `-speed` mm/s. Stops to eat, backs up, or bolts when the matching group's spikes per window cross its threshold (`-eat-th`, `-back-th`, `-flee-th`) — a single stray spike should not change what the fly is doing. Escaping and backing up are ballistic: once triggered they persist for `-hold` ms instead of being re-decided every window. Turning is `-turn-gain` × (left − right `DNa02`) rad/s, plus `-wander` random turning (real flies meander; without it a quiet brain walks in a straight line).
@@ -72,6 +84,8 @@ Whether left DNa02 really means "turn left" in this model is still unverified, a
 | `-wander` | 0.8 | Random turning, rad/s |
 | `-loom-gain` | 300 | Hz per 1/s of inverse time-to-contact into LPLC2 |
 | `-light-gain` | 120 | Hz at a lamp's centre into the ocelli |
+| `-adapt-tau` | 400 | Sensory adaptation time constant, ms (0 = off) |
+| `-adapt-tonic` | 0.2 | Fraction of a steady stimulus that survives adaptation (0 = pure change detector) |
 | `-eat-th`, `-back-th`, `-flee-th` | 20, 3, 1 | Spikes per window needed to stop, reverse, bolt |
 | `-hold` | 250 | How long an escape or reversal persists, ms |
 | `-log` | off | Print every tick to stderr: time, position, speed, motor counts, non-zero senses |

@@ -81,6 +81,8 @@ type World struct {
 	speed, turnGain, wander float64
 	turnSign                float64
 	loomGain, lightGain     float64
+	adaptTau, adaptTonic    float64
+	base                    map[string]float64 // adapting baseline per selector
 	thEat, thBack, thFlee   int
 	holdMs                  float64
 	holdLeft, holdV         float64
@@ -104,13 +106,17 @@ func main() {
 	thBack := flag.Int("back-th", 3, "spikes per window of MDN before the fly walks backwards")
 	thFlee := flag.Int("flee-th", 1, "spikes per window of DNp01 before the fly bolts")
 	hold := flag.Float64("hold", 250, "once escaping or backing up, keep doing it for this long, ms (actions are ballistic, not re-decided every window)")
+	adaptTau := flag.Float64("adapt-tau", 400, "sensory adaptation time constant, ms (0 = no adaptation)")
+	adaptTonic := flag.Float64("adapt-tonic", 0.2, "fraction of a steady stimulus that survives adaptation")
 	logTick := flag.Bool("log", false, "print each tick: time, position, motor counts, non-zero senses")
 	flag.Parse()
 
-	w := &World{motor: map[string]int{}, sense: map[string]int{}, clients: map[chan []byte]bool{},
-		speed: *speed, turnGain: *turnGain, turnSign: *turnSign, wander: *wander,
+	w := &World{motor: map[string]int{}, sense: map[string]int{}, base: map[string]float64{},
+		clients: map[chan []byte]bool{},
+		speed:   *speed, turnGain: *turnGain, turnSign: *turnSign, wander: *wander,
 		loomGain: *loomGain, lightGain: *lightGain,
-		thEat: *thEat, thBack: *thBack, thFlee: *thFlee, holdMs: *hold, logTick: *logTick}
+		thEat: *thEat, thBack: *thBack, thFlee: *thFlee, holdMs: *hold,
+		adaptTau: *adaptTau, adaptTonic: *adaptTonic, logTick: *logTick}
 	w.sc = defaultScene()
 	if f, err := os.ReadFile(*scenePath); err == nil {
 		if err := json.Unmarshal(f, &w.sc); err != nil {
@@ -328,10 +334,29 @@ func (w *World) tick(dt float64) {
 		}
 	}
 
-	// send only what changed; selectors no longer present fall back to 0
+	// selectors no longer present fall back to 0, so their baselines decay too
 	for k := range w.sense {
 		if _, ok := rate[k]; !ok {
 			rate[k] = 0
+		}
+	}
+
+	// Sensory adaptation. Receptor neurons report change, not absolute level: a
+	// step gives a full transient that decays to adaptTonic of itself as the
+	// baseline catches up. Cheaper as well as more lifelike, since a fly sitting
+	// in steady light stops driving its eye at all.
+	//
+	// Skipped for LPLC2 and HS, which are already change detectors (adapting them
+	// would differentiate twice), and for PAM, which is our reward injection
+	// rather than a sense.
+	if w.adaptTau > 0 {
+		for k, raw := range rate {
+			if strings.Contains(k, "LPLC2") || strings.Contains(k, "HS[") || strings.HasPrefix(k, "PAM") {
+				continue
+			}
+			base := w.base[k]
+			rate[k] = math.Max(0, raw-(1-w.adaptTonic)*base)
+			w.base[k] = base + (raw-base)*dt*1000/w.adaptTau
 		}
 	}
 	for k, r := range rate {
