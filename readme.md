@@ -40,7 +40,7 @@ Scenes are JSON (`-scene`, default `scene.json`), plain enough to diff in git.
 | Lamp brightness per eye | `ocellar&left`, `ocellar&right`, `ocellar&center` | Each eye looks 50° off the midline; light falls off with distance |
 | Odor concentration at each antenna | `<channel>&left`, `<channel>&right` | Gaussian plume; antennae exaggerated to 4 mm apart so the difference is usable |
 | Wall approaching each eye | `LPLC2&left`, `LPLC2&right` | ∝ 1 / time-to-contact, within 60 mm, scaled by `-loom-gain` |
-| Antenna against a wall | `head_bristle&left`, `head_bristle&right` | Touch. The natural trigger for backing up |
+| Antenna against a wall | `head_bristle&left`, `head_bristle&right` | Touch |
 | The fly's own turning | `\bHS[ENS]\b&right` when turning left, `&left` when turning right | Self-motion seen as optic flow |
 | Standing on sugar | `sugar/water` 100 Hz + `PAM` 50 Hz | The PAM part stands in for the gut's reward signal, which the model lacks |
 | Standing on bitter | `bitter` 100 Hz | Drives punishment dopamine by itself |
@@ -59,7 +59,29 @@ Measured with a motionless fly facing a steady lamp: `ocellar&left` 77 → 24 Hz
 
 ### What the brain does to the body
 
-Walks forward by default at `-speed` mm/s. Stops to eat, backs up, or bolts when the matching group's spikes per window cross its threshold (`-eat-th`, `-back-th`, `-flee-th`) — a single stray spike should not change what the fly is doing. Escaping and backing up are ballistic: once triggered they persist for `-hold` ms instead of being re-decided every window. Turning is `-turn-gain` × (left − right `DNa02`) rad/s, plus `-wander` random turning (real flies meander; without it a quiet brain walks in a straight line).
+Walks forward by default at `-speed` mm/s. Stops to eat, backs up, or bolts when the matching group's spikes per window cross its threshold (`-eat-th`, `-back-th`, `-flee-th`) — a single stray spike should not change what the fly is doing. When escape and reverse fire at once, whichever is further past its own threshold wins; neither has fixed priority. Both are ballistic: once triggered they persist for `-hold` ms instead of being re-decided every window.
+
+An escape is a **fast retreat**, not a sprint: the giant fibre fires a takeoff jump away from the looming object, and a walking body cannot jump, so `-flee-speed` defaults to −3. Set it positive if you want the fly to charge instead.
+
+### Thresholds
+
+A threshold is spikes per window for the whole group, so it depends on how many neurons are in it:
+
+    spikes per window = firing rate (Hz) × neurons in group × window (0.05 s)
+
+`DNp01` and `DNg15` are two neurons each, so `-flee-th 15` means roughly 150 Hz and `-back-th 25` roughly 250 Hz — a real commitment, not a flicker. **Re-tune after any `-group` change**, because a group of 300 neurons and a group of 2 produce completely different counts. Read the distribution off your own run:
+
+    ./flyworld -log 2>&1 | grep -o 'back=[0-9]*' | sort -t= -k2 -n | uniq -c
+
+Put the threshold above the resting chatter and below the peaks.
+
+**The default groups are guesses, and the connectome can overrule them.** `-group name=selector` re-points any of `turnL turnR back flee eat` at different neurons, or adds a group of your own, without recompiling:
+
+    ./flyworld -group back=DNg15 -group probe='MBON&left'
+
+Before trusting a default, ask the wiring what a stimulus actually reaches — flybrain's `downstream <regex>` and `upstream <regex>` answer that without running anything. Head touch, for instance, does not reach `MDN` in this connectome at all — which is why `back` defaults to `DNg15`, the strongest head-touch descending output there is (+1009 mV over 147 synapses, bilateral). The connectome says touch drives it; what behaviour it produces is not in the data, so treat "reverse" as a working guess.
+
+Turning is `-turn-gain` × (left − right `DNa02`) rad/s, plus `-wander` random turning (real flies meander; without it a quiet brain walks in a straight line).
 
 **Speed is in fly time, not wall-clock time.** The world advances 50 ms per brain window, and the real connectome runs well below real time, so a biologically correct 10 mm/s can look like the fly is standing still. Raise `-speed` until the motion reads on screen; it changes how far the fly travels per unit of brain time, nothing else.
 
@@ -86,8 +108,10 @@ Whether left DNa02 really means "turn left" in this model is still unverified, a
 | `-light-gain` | 120 | Hz at a lamp's centre into the ocelli |
 | `-adapt-tau` | 400 | Sensory adaptation time constant, ms (0 = off) |
 | `-adapt-tonic` | 0.2 | Fraction of a steady stimulus that survives adaptation (0 = pure change detector) |
-| `-eat-th`, `-back-th`, `-flee-th` | 20, 3, 1 | Spikes per window needed to stop, reverse, bolt |
+| `-eat-th`, `-back-th`, `-flee-th` | 20, 25, 15 | Spikes per window needed to stop, reverse, bolt |
+| `-flee-speed` | -3 | Body speed during an escape, in units of `-speed` |
 | `-hold` | 250 | How long an escape or reversal persists, ms |
+| `-group name=sel` | | Override or add a motor readout group (repeatable) |
 | `-log` | off | Print every tick to stderr: time, position, speed, motor counts, non-zero senses |
 | `-brain-args` | | Extra flybrain flags, e.g. `"-lr 0.05"` |
 
@@ -106,4 +130,4 @@ flyworld only speaks flybrain's text protocol, so swapping either side is easy:
 - **world → brain** (stdin): `stim <selector> <hz>`, sent only when a rate changes
 - **brain → world** (stdout): `W <t_ms> <group> <spikes>`, one line per watched group per window; the last group (`eat`) closes a window and triggers a world tick
 
-flybrain is started as `flybrain -live -q -learn -window 50 -watch turnL=DNa02&left -watch turnR=DNa02&right -watch back=MDN -watch flee=DNp01 -watch eat=ingestion_motor|proboscis_motor`.
+flybrain is started as `flybrain -live -q -learn -window 50 -watch turnL=DNa02&left -watch turnR=DNa02&right -watch back=DNg15 -watch flee=DNp01 -watch eat=ingestion_motor|proboscis_motor`.

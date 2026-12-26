@@ -63,7 +63,8 @@ type Scene struct {
 var groups = [][2]string{
 	{"turnL", "DNa02&left"},
 	{"turnR", "DNa02&right"},
-	{"back", "MDN"},
+	{"back", "DNg15"}, // the strongest head-touch descending output in this connectome
+
 	{"flee", "DNp01"},
 	{"eat", "ingestion_motor|proboscis_motor"}, // keep last: it closes a window
 }
@@ -84,6 +85,7 @@ type World struct {
 	turnSign                float64
 	loomGain, lightGain     float64
 	adaptTau, adaptTonic    float64
+	fleeSpeed               float64
 	base                    map[string]float64 // adapting baseline per selector
 	thEat, thBack, thFlee   int
 	holdMs                  float64
@@ -105,8 +107,9 @@ func main() {
 	loomGain := flag.Float64("loom-gain", 300, "Hz per 1/s of inverse time-to-contact into LPLC2")
 	lightGain := flag.Float64("light-gain", 120, "Hz at a lamp's centre into the ocelli")
 	thEat := flag.Int("eat-th", 20, "spikes per window of ingestion/proboscis motor before the fly stops to eat")
-	thBack := flag.Int("back-th", 3, "spikes per window of MDN before the fly walks backwards")
-	thFlee := flag.Int("flee-th", 1, "spikes per window of DNp01 before the fly bolts")
+	thBack := flag.Int("back-th", 25, "spikes per window of the back group before the fly reverses")
+	thFlee := flag.Int("flee-th", 15, "spikes per window of the flee group before the fly bolts")
+	fleeSpeed := flag.Float64("flee-speed", -3, "body speed during an escape, in units of -speed (negative = away from whatever is in front)")
 	hold := flag.Float64("hold", 250, "once escaping or backing up, keep doing it for this long, ms (actions are ballistic, not re-decided every window)")
 	adaptTau := flag.Float64("adapt-tau", 400, "sensory adaptation time constant, ms (0 = no adaptation)")
 	adaptTonic := flag.Float64("adapt-tonic", 0.2, "fraction of a steady stimulus that survives adaptation")
@@ -120,7 +123,7 @@ func main() {
 		speed:   *speed, turnGain: *turnGain, turnSign: *turnSign, wander: *wander,
 		loomGain: *loomGain, lightGain: *lightGain,
 		thEat: *thEat, thBack: *thBack, thFlee: *thFlee, holdMs: *hold,
-		adaptTau: *adaptTau, adaptTonic: *adaptTonic, logTick: *logTick}
+		adaptTau: *adaptTau, adaptTonic: *adaptTonic, fleeSpeed: *fleeSpeed, logTick: *logTick}
 	for _, g := range regroup {
 		k := strings.Index(g, "=")
 		if k < 1 {
@@ -288,7 +291,9 @@ func (w *World) tick(dt float64) {
 	back := float64(m["back"]) / float64(max(1, w.thBack))
 	switch {
 	case flee >= 1 || back >= 1:
-		v = 3 // escape: ballistic, hold it
+		// The giant fibre fires a takeoff jump away from the looming object. A
+		// walking body cannot jump, so an escape is a fast retreat instead.
+		v = w.fleeSpeed
 		if back > flee {
 			v = -1
 		}
