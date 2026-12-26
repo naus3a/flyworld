@@ -25,6 +25,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -79,6 +80,11 @@ type World struct {
 
 	speed, turnGain, wander float64
 	turnSign                float64
+	loomGain, lightGain     float64
+	thEat, thBack, thFlee   int
+	holdMs                  float64
+	holdLeft, holdV         float64
+	logTick                 bool
 }
 
 func main() {
@@ -91,11 +97,20 @@ func main() {
 	speed := flag.Float64("speed", 10, "walking speed, mm/s (real flies: ~10-20)")
 	turnGain := flag.Float64("turn-gain", 0.4, "rad/s per spike of DNa02 left-right difference per window")
 	turnSign := flag.Float64("turn-sign", 1, "+1: left DNa02 turns left; -1 flips it")
-	wander := flag.Float64("wander", 1.5, "random turning, rad/s (real flies meander)")
+	wander := flag.Float64("wander", 0.8, "random turning, rad/s (real flies meander)")
+	loomGain := flag.Float64("loom-gain", 300, "Hz per 1/s of inverse time-to-contact into LPLC2")
+	lightGain := flag.Float64("light-gain", 120, "Hz at a lamp's centre into the ocelli")
+	thEat := flag.Int("eat-th", 20, "spikes per window of ingestion/proboscis motor before the fly stops to eat")
+	thBack := flag.Int("back-th", 3, "spikes per window of MDN before the fly walks backwards")
+	thFlee := flag.Int("flee-th", 1, "spikes per window of DNp01 before the fly bolts")
+	hold := flag.Float64("hold", 250, "once escaping or backing up, keep doing it for this long, ms (actions are ballistic, not re-decided every window)")
+	logTick := flag.Bool("log", false, "print each tick: time, position, motor counts, non-zero senses")
 	flag.Parse()
 
 	w := &World{motor: map[string]int{}, sense: map[string]int{}, clients: map[chan []byte]bool{},
-		speed: *speed, turnGain: *turnGain, turnSign: *turnSign, wander: *wander}
+		speed: *speed, turnGain: *turnGain, turnSign: *turnSign, wander: *wander,
+		loomGain: *loomGain, lightGain: *lightGain,
+		thEat: *thEat, thBack: *thBack, thFlee: *thFlee, holdMs: *hold, logTick: *logTick}
 	w.sc = defaultScene()
 	if f, err := os.ReadFile(*scenePath); err == nil {
 		if err := json.Unmarshal(f, &w.sc); err != nil {
@@ -235,12 +250,15 @@ func (w *World) tick(dt float64) {
 
 	// --- body: motor counts -> movement ---
 	v := 1.0 // flies walk by default
+	w.holdLeft -= dt * 1000
 	switch {
-	case m["flee"] > 0:
-		v = 3
-	case m["back"] > 0:
-		v = -1
-	case m["eat"] > 0:
+	case m["flee"] >= w.thFlee:
+		v, w.holdV, w.holdLeft = 3, 3, w.holdMs // escape: ballistic, hold it
+	case m["back"] >= w.thBack:
+		v, w.holdV, w.holdLeft = -1, -1, w.holdMs
+	case w.holdLeft > 0:
+		v = w.holdV
+	case m["eat"] >= w.thEat:
 		v = 0 // stop to eat
 	}
 	w.omega = w.turnSign*w.turnGain*float64(m["turnL"]-m["turnR"]) + w.wander*rand.NormFloat64()
@@ -266,7 +284,7 @@ func (w *World) tick(dt float64) {
 				d := math.Hypot(o.X-fl.X, o.Y-fl.Y)
 				c := math.Cos(math.Atan2(o.Y-fl.Y, o.X-fl.X) - axis)
 				if c > 0 {
-					rate["ocellar&"+side[s]] += 150 * o.S * c / (1 + sq(d/o.R))
+					rate["ocellar&"+side[s]] += w.lightGain * o.S * c / (1 + sq(d/o.R))
 				}
 			case "odor":
 				if o.Channel == "" {
@@ -280,9 +298,13 @@ func (w *World) tick(dt float64) {
 		// looming: how fast the wall ahead of each eye (30deg off midline) approaches
 		D := wallDist(fl.X, fl.Y, fl.H+sgn[s]*30*math.Pi/180, w.sc.W, w.sc.H)
 		if p := w.prevD[s]; p > 0 && D < 60 {
-			rate["LPLC2&"+side[s]] = 40 * math.Max(0, (p-D)/dt) / D // ~ 1/time-to-contact
+			rate["LPLC2&"+side[s]] = w.loomGain * math.Max(0, (p-D)/dt) / D // ~ 1/time-to-contact
 		}
 		w.prevD[s] = D
+		// touch: this antenna is against a wall. The natural trigger for backing up.
+		if ax < 3 || ax > w.sc.W-3 || ay < 3 || ay > w.sc.H-3 {
+			rate["head_bristle&"+side[s]] = 120
+		}
 	}
 	rate["ocellar&center"] = (rate["ocellar&left"] + rate["ocellar&right"]) / 2
 	// self-motion: turning left makes the world sweep front-to-back across the RIGHT eye,
@@ -320,6 +342,24 @@ func (w *World) tick(dt float64) {
 		}
 	}
 
+	if w.logTick {
+		var b strings.Builder
+		fmt.Fprintf(&b, "%7.1f (%5.1f,%5.1f) v=%+.0f", w.t, fl.X, fl.Y, v)
+		for _, g := range groups {
+			fmt.Fprintf(&b, " %s=%d", g[0], m[g[0]])
+		}
+		keys := make([]string, 0, len(w.sense))
+		for k, r := range w.sense {
+			if r > 0 {
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fmt.Fprintf(&b, " %s=%d", k, w.sense[k])
+		}
+		fmt.Fprintln(os.Stderr, b.String())
+	}
 	w.broadcast("tick", map[string]any{"t": w.t, "fly": w.fly, "motor": w.motor, "sense": w.sense})
 }
 

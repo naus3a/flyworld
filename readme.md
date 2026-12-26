@@ -39,14 +39,17 @@ Scenes are JSON (`-scene`, default `scene.json`), plain enough to diff in git.
 |---|---|---|
 | Lamp brightness per eye | `ocellar&left`, `ocellar&right`, `ocellar&center` | Each eye looks 50° off the midline; light falls off with distance |
 | Odor concentration at each antenna | `<channel>&left`, `<channel>&right` | Gaussian plume; antennae exaggerated to 4 mm apart so the difference is usable |
-| Wall approaching each eye | `LPLC2&left`, `LPLC2&right` | ∝ 1 / time-to-contact, within 60 mm |
+| Wall approaching each eye | `LPLC2&left`, `LPLC2&right` | ∝ 1 / time-to-contact, within 60 mm, scaled by `-loom-gain` |
+| Antenna against a wall | `head_bristle&left`, `head_bristle&right` | Touch. The natural trigger for backing up |
 | The fly's own turning | `\bHS[ENS]\b&right` when turning left, `&left` when turning right | Self-motion seen as optic flow |
 | Standing on sugar | `sugar/water` 100 Hz + `PAM` 50 Hz | The PAM part stands in for the gut's reward signal, which the model lacks |
 | Standing on bitter | `bitter` 100 Hz | Drives punishment dopamine by itself |
 
 ### What the brain does to the body
 
-Walks forward by default at `-speed` mm/s. Stops while `ingestion_motor|proboscis_motor` fire (eating), backs up on `MDN`, sprints on `DNp01` (escape), turns at `-turn-gain` × (left − right `DNa02`) rad/s, plus `-wander` random turning (real flies meander; without it a quiet brain walks in a straight line).
+Walks forward by default at `-speed` mm/s. Stops to eat, backs up, or bolts when the matching group's spikes per window cross its threshold (`-eat-th`, `-back-th`, `-flee-th`) — a single stray spike should not change what the fly is doing. Escaping and backing up are ballistic: once triggered they persist for `-hold` ms instead of being re-decided every window. Turning is `-turn-gain` × (left − right `DNa02`) rad/s, plus `-wander` random turning (real flies meander; without it a quiet brain walks in a straight line).
+
+**Speed is in fly time, not wall-clock time.** The world advances 50 ms per brain window, and the real connectome runs well below real time, so a biologically correct 10 mm/s can look like the fly is standing still. Raise `-speed` until the motion reads on screen; it changes how far the fly travels per unit of brain time, nothing else.
 
 ### Calibrating the turn sign
 
@@ -64,9 +67,14 @@ Whether left DNa02 really means "turn left" in this model is still unverified, a
 | `-brain` | next to flyworld, `../flybrain/flybrain`, `$PATH` | flybrain executable |
 | `-memory` | | Passed to flybrain: learned memories persist across runs |
 | `-window` | 50 | Tick length, ms |
-| `-speed` | 10 | Walking speed, mm/s |
+| `-speed` | 10 | Walking speed, mm/s of *brain* time (see above) |
 | `-turn-gain`, `-turn-sign` | 0.4, +1 | Steering strength and direction |
-| `-wander` | 1.5 | Random turning, rad/s |
+| `-wander` | 0.8 | Random turning, rad/s |
+| `-loom-gain` | 300 | Hz per 1/s of inverse time-to-contact into LPLC2 |
+| `-light-gain` | 120 | Hz at a lamp's centre into the ocelli |
+| `-eat-th`, `-back-th`, `-flee-th` | 20, 3, 1 | Spikes per window needed to stop, reverse, bolt |
+| `-hold` | 250 | How long an escape or reversal persists, ms |
+| `-log` | off | Print every tick to stderr: time, position, speed, motor counts, non-zero senses |
 | `-brain-args` | | Extra flybrain flags, e.g. `"-lr 0.05"` |
 
 flybrain always runs with `-live -q -learn` here, so the mushroom body learns from everything the fly experiences.
