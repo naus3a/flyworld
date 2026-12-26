@@ -1,0 +1,87 @@
+# flyworld
+
+A 2D arena for [flybrain](https://github.com/naus3a/flybrain), the simulated fruit fly brain, with a live browser editor. Go standard library + one plain HTML page, no dependencies.
+
+## Requirements
+
+- A built flybrain with its FlyWire data files (see the flybrain README). It needs the `&` selectors and `watch` command, i.e. the version from the same date as this repo.
+- Go 1.21+ and a browser.
+
+Suggested layout, two sibling checkouts:
+
+    ~/src/flybrain/flybrain        (+ the .csv.gz data files)
+    ~/src/flyworld/flyworld
+
+## Running
+
+`flyworld/` is a small world for the fly: a flat arena (like a lab dish) with lamps, odor sources, sugar and bitter patches. It runs flybrain as a child process, turns the fly's position into senses, and turns its descending neurons into walking. You watch and edit it live in a browser.
+
+    go build && ./flyworld
+    # open http://localhost:8080
+
+flybrain is looked up next to the flyworld executable, then in a sibling checkout (`../flybrain/flybrain`), then on `$PATH`; or point at it with `-brain`. flybrain finds its connectome files next to itself as usual. The world runs on the brain's clock: every 50 ms brain window advances the world 50 ms, so a slow brain means a slow-motion world, never a desync.
+
+### The editor
+
+- **Drag** objects to move them while the fly runs. **Shift-drag** duplicates.
+- **Mouse wheel** over an object changes its radius; **shift-wheel** changes its strength.
+- **Drag the fly** to place it; **wheel over the fly** rotates it.
+- Keys: `1` lamp, `2` odor, `3` sugar, `4` bitter (added at the cursor), `D` duplicate selected, `Del` delete, `S` save scene, `C` clear trail, `E` export SVG.
+- Click an object to edit its numbers in the side panel; for odors, `channel` is the ORN type it excites (default `ORN_DM1`).
+- The side panel shows live **senses** (Hz sent to the brain) and **motor** counts.
+- **Export SVG** writes arena, patches and the fly's trail in real millimetres: ready for a pen plotter.
+
+Scenes are JSON (`-scene`, default `scene.json`), plain enough to diff in git.
+
+### What the world sends to the brain (every tick)
+
+| World | Brain selector | Notes |
+|---|---|---|
+| Lamp brightness per eye | `ocellar&left`, `ocellar&right`, `ocellar&center` | Each eye looks 50° off the midline; light falls off with distance |
+| Odor concentration at each antenna | `<channel>&left`, `<channel>&right` | Gaussian plume; antennae exaggerated to 4 mm apart so the difference is usable |
+| Wall approaching each eye | `LPLC2&left`, `LPLC2&right` | ∝ 1 / time-to-contact, within 60 mm |
+| The fly's own turning | `\bHS[ENS]\b&right` when turning left, `&left` when turning right | Self-motion seen as optic flow |
+| Standing on sugar | `sugar/water` 100 Hz + `PAM` 50 Hz | The PAM part stands in for the gut's reward signal, which the model lacks |
+| Standing on bitter | `bitter` 100 Hz | Drives punishment dopamine by itself |
+
+### What the brain does to the body
+
+Walks forward by default at `-speed` mm/s. Stops while `ingestion_motor|proboscis_motor` fire (eating), backs up on `MDN`, sprints on `DNp01` (escape), turns at `-turn-gain` × (left − right `DNa02`) rad/s, plus `-wander` random turning (real flies meander; without it a quiet brain walks in a straight line).
+
+### Calibrating the turn sign
+
+Whether left DNa02 really means "turn left" in this model is still unverified, and flyworld can test it. Turning produces HS input, HS drives the steering neurons, steering changes turning: a loop. Run with `-wander 0.5` and watch the trail:
+
+- smooth, gently curving paths → the loop corrects itself (correct sign)
+- tight spirals or spinning in place → the loop amplifies itself: run with `-turn-sign -1`
+
+### Flags
+
+| Flag | Default | |
+|---|---|---|
+| `-addr` | `localhost:8080` | Editor address |
+| `-scene` | `scene.json` | Scene file to load / save |
+| `-brain` | next to flyworld, `../flybrain/flybrain`, `$PATH` | flybrain executable |
+| `-memory` | | Passed to flybrain: learned memories persist across runs |
+| `-window` | 50 | Tick length, ms |
+| `-speed` | 10 | Walking speed, mm/s |
+| `-turn-gain`, `-turn-sign` | 0.4, +1 | Steering strength and direction |
+| `-wander` | 1.5 | Random turning, rad/s |
+| `-brain-args` | | Extra flybrain flags, e.g. `"-lr 0.05"` |
+
+flybrain always runs with `-live -q -learn` here, so the mushroom body learns from everything the fly experiences.
+
+### First experiment: learning to avoid a smell
+
+The default scene puts an `ORN_DM1` odor source on top of a bitter patch, with a sugar patch elsewhere. Watch the trail near the odor over a few minutes: if the fly learns, its visits to the odor should get shorter or rarer after it has stepped into bitter a few times. Then drag the odor away from the bitter patch: a fly that learned should still avoid the smell alone. Run with `-memory fly.mem` and the aversion survives a restart.
+
+Whether DM1 attracts the fly at all in this model is part of the experiment: try other `channel`s if it ignores it.
+
+## The interface to the brain
+
+flyworld only speaks flybrain's text protocol, so swapping either side is easy:
+
+- **world → brain** (stdin): `stim <selector> <hz>`, sent only when a rate changes
+- **brain → world** (stdout): `W <t_ms> <group> <spikes>`, one line per watched group per window; the last group (`eat`) closes a window and triggers a world tick
+
+flybrain is started as `flybrain -live -q -learn -window 50 -watch turnL=DNa02&left -watch turnR=DNa02&right -watch back=MDN -watch flee=DNp01 -watch eat=ingestion_motor|proboscis_motor`.

@@ -1,0 +1,210 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>flyworld</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #111; color: #ccc; font: 12px ui-monospace, monospace; overflow: hidden; }
+  #bar { position: fixed; top: 0; left: 0; right: 0; padding: 6px 10px; background: #1b1b1b; border-bottom: 1px solid #333; }
+  #bar button { font: inherit; background: #2a2a2a; color: #ddd; border: 1px solid #444; padding: 3px 8px; cursor: pointer; }
+  #bar button:hover { background: #3a3a3a; }
+  #side { position: fixed; top: 34px; right: 0; width: 230px; bottom: 0; padding: 10px; background: #161616; border-left: 1px solid #333; overflow: auto; }
+  #side h3 { margin: 12px 0 4px; color: #888; font-size: 11px; text-transform: uppercase; }
+  #side label { display: block; margin: 4px 0; }
+  #side input { width: 120px; font: inherit; background: #222; color: #ddd; border: 1px solid #444; }
+  .row { display: flex; align-items: center; gap: 6px; height: 14px; }
+  .row span:first-child { width: 120px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .barbg { flex: 1; height: 6px; background: #262626; }
+  .barfg { height: 6px; background: #7ab; }
+  canvas { position: fixed; top: 34px; left: 0; }
+  #msg { color: #8c8; margin-left: 10px; }
+</style>
+</head>
+<body>
+<div id="bar">
+  add at cursor: <button data-add="light">1 light</button> <button data-add="odor">2 odor</button>
+  <button data-add="sugar">3 sugar</button> <button data-add="bitter">4 bitter</button>
+  &nbsp;| <button id="save">S save</button> <button id="clear">C clear trail</button> <button id="svg">E export svg</button>
+  <span id="msg"></span>
+</div>
+<canvas id="c"></canvas>
+<div id="side">
+  <div id="t">waiting for brain…</div>
+  <h3>selected</h3><div id="props">nothing (click an object)</div>
+  <h3>senses (Hz → brain)</h3><div id="sense"></div>
+  <h3>motor (spikes / window)</h3><div id="motor"></div>
+  <h3>keys</h3>
+  <div style="color:#888; line-height:1.5">
+    drag: move · shift-drag: duplicate<br>
+    wheel: radius · shift-wheel: strength<br>
+    wheel on fly: rotate it<br>
+    D: duplicate · Del: delete<br>
+    1-4: add · S save · C clear · E svg
+  </div>
+</div>
+<script>
+const COL = { light: '#ffd84a', odor: '#b07cff', sugar: '#4fd16b', bitter: '#ff5a4a' };
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+let scene = { w: 300, h: 200, objects: [] }, fly = { x: 150, y: 100, h: 0 };
+let trail = [], sel = null, drag = null, mouse = { x: 0, y: 0 }, k = 1, ox = 0, oy = 0;
+
+// ---- coordinates: world mm, y up  <->  screen px ----
+function layout() {
+  cv.width = innerWidth - 231; cv.height = innerHeight - 34;
+  k = Math.min((cv.width - 40) / scene.w, (cv.height - 40) / scene.h);
+  ox = (cv.width - scene.w * k) / 2; oy = (cv.height - scene.h * k) / 2;
+}
+const sx = x => ox + x * k, sy = y => oy + (scene.h - y) * k;
+const wx = px => (px - ox) / k, wy = py => scene.h - (py - oy) / k;
+
+// ---- server ----
+let pending = null;
+function push() {                     // send the scene, at most every 60 ms
+  if (pending) return;
+  pending = setTimeout(() => {
+    pending = null;
+    fetch('/scene', { method: 'PUT', body: JSON.stringify(scene) });
+  }, 60);
+}
+const moveFly = () => fetch('/fly', { method: 'POST', body: JSON.stringify(fly) });
+const flash = s => { const m = document.getElementById('msg'); m.textContent = s; setTimeout(() => m.textContent = '', 2000); };
+
+const es = new EventSource('/events');
+es.addEventListener('scene', e => {
+  const s = JSON.parse(e.data);
+  if (!drag) { scene = s; if (sel) sel = scene.objects.find(o => o.id === sel.id) || null; layout(); showProps(); }
+});
+es.addEventListener('tick', e => {
+  const d = JSON.parse(e.data);
+  if (!(drag && drag.fly)) fly = d.fly;
+  trail.push([fly.x, fly.y]); if (trail.length > 50000) trail.shift();
+  document.getElementById('t').textContent = 'brain time ' + (d.t / 1000).toFixed(1) + ' s';
+  bars('sense', d.sense, 150); bars('motor', d.motor, 10);
+});
+
+function bars(id, obj, max) {
+  document.getElementById(id).innerHTML = Object.keys(obj).sort().map(n =>
+    `<div class="row"><span title="${n}">${n.replace('\\b', '').replace('\\b', '')}</span><span>${obj[n]}</span>` +
+    `<div class="barbg"><div class="barfg" style="width:${Math.min(100, 100 * obj[n] / max)}%"></div></div></div>`).join('');
+}
+
+// ---- editing ----
+const nextId = () => scene.objects.reduce((m, o) => Math.max(m, o.id), 0) + 1;
+function add(type, x, y) {
+  const o = { id: nextId(), type, x, y, s: 1, r: { light: 150, odor: 40, sugar: 15, bitter: 15 }[type] };
+  if (type === 'odor') o.channel = 'ORN_DM1';
+  scene.objects.push(o); sel = o; push(); showProps();
+}
+const dup = (o, x, y) => { const c = { ...o, id: nextId(), x, y }; scene.objects.push(c); push(); return c; };
+function hit(px, py) {                 // object under the cursor (patches by area, sources by centre)
+  let best = null, bd = 1e9;
+  for (const o of scene.objects) {
+    const d = Math.hypot(sx(o.x) - px, sy(o.y) - py);
+    const reach = (o.type === 'sugar' || o.type === 'bitter') ? Math.max(10, o.r * k) : 10;
+    if (d < reach && d < bd) { best = o; bd = d; }
+  }
+  return best;
+}
+const onFly = (px, py) => Math.hypot(sx(fly.x) - px, sy(fly.y) - py) < 12;
+
+cv.onmousedown = e => {
+  const o = hit(e.offsetX, e.offsetY);
+  if (onFly(e.offsetX, e.offsetY) && !o) { drag = { fly: true }; return; }
+  sel = o; showProps();
+  if (o) drag = { o: e.shiftKey ? dup(o, o.x, o.y) : o, dx: wx(e.offsetX) - o.x, dy: wy(e.offsetY) - o.y };
+  if (drag) sel = drag.o;
+};
+cv.onmousemove = e => {
+  mouse = { x: wx(e.offsetX), y: wy(e.offsetY) };
+  if (!drag) return;
+  if (drag.fly) { fly.x = mouse.x; fly.y = mouse.y; moveFly(); return; }
+  drag.o.x = mouse.x - drag.dx; drag.o.y = mouse.y - drag.dy; push(); showProps();
+};
+onmouseup = () => { drag = null; };
+cv.onwheel = e => {
+  e.preventDefault();
+  const f = e.deltaY < 0 ? 1.1 : 1 / 1.1;
+  if (onFly(e.offsetX, e.offsetY)) { fly.h += (e.deltaY < 0 ? 0.2 : -0.2); moveFly(); return; }
+  const o = hit(e.offsetX, e.offsetY) || sel; if (!o) return;
+  if (e.shiftKey) o.s = +(o.s * f).toFixed(3); else o.r = +(o.r * f).toFixed(1);
+  sel = o; push(); showProps();
+};
+onkeydown = e => {
+  if (e.target.tagName === 'INPUT') return;
+  const key = e.key.toLowerCase();
+  const types = { 1: 'light', 2: 'odor', 3: 'sugar', 4: 'bitter' };
+  if (types[key]) add(types[key], mouse.x, mouse.y);
+  else if ((key === 'delete' || key === 'backspace') && sel) { scene.objects = scene.objects.filter(o => o !== sel); sel = null; push(); showProps(); }
+  else if (key === 'd' && sel) { sel = dup(sel, mouse.x, mouse.y); showProps(); }
+  else if (key === 's') save();
+  else if (key === 'c') trail = [];
+  else if (key === 'e') svg();
+};
+document.querySelectorAll('[data-add]').forEach(b => b.onclick = () => add(b.dataset.add, scene.w / 2, scene.h / 2));
+document.getElementById('save').onclick = save;
+document.getElementById('clear').onclick = () => trail = [];
+document.getElementById('svg').onclick = svg;
+function save() { fetch('/save', { method: 'POST' }).then(r => r.text()).then(flash); }
+
+function showProps() {
+  const p = document.getElementById('props');
+  if (!sel) { p.textContent = 'nothing (click an object)'; return; }
+  const f = (n, v) => `<label>${n} <input data-f="${n}" value="${v}"></label>`;
+  p.innerHTML = `<b style="color:${COL[sel.type]}">${sel.type} #${sel.id}</b>` +
+    f('x', sel.x.toFixed(1)) + f('y', sel.y.toFixed(1)) +
+    f('r', sel.r) + f('s', sel.s) + (sel.type === 'odor' ? f('channel', sel.channel) : '');
+  p.querySelectorAll('input').forEach(i => i.onchange = () => {
+    sel[i.dataset.f] = i.dataset.f === 'channel' ? i.value : +i.value; push();
+  });
+}
+
+// ---- drawing ----
+function draw() {
+  ctx.fillStyle = '#111'; ctx.fillRect(0, 0, cv.width, cv.height);
+  ctx.fillStyle = '#181818'; ctx.strokeStyle = '#555';
+  ctx.fillRect(sx(0), sy(scene.h), scene.w * k, scene.h * k); ctx.strokeRect(sx(0), sy(scene.h), scene.w * k, scene.h * k);
+  for (const o of scene.objects) {
+    const c = COL[o.type], x = sx(o.x), y = sy(o.y), r = o.r * k;
+    if (o.type === 'light' || o.type === 'odor') {
+      const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+      g.addColorStop(0, c + '55'); g.addColorStop(1, c + '00');
+      ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill();
+      ctx.fillStyle = c; ctx.beginPath(); ctx.arc(x, y, 5, 0, 7); ctx.fill();
+      if (o.type === 'odor') { ctx.fillStyle = '#aaa'; ctx.fillText(o.channel, x + 8, y - 8); }
+    } else {
+      ctx.fillStyle = c + '44'; ctx.strokeStyle = c;
+      ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill(); ctx.stroke();
+    }
+    if (o === sel) { ctx.strokeStyle = '#fff'; ctx.setLineDash([3, 3]); ctx.beginPath(); ctx.arc(x, y, Math.max(9, o.type === 'sugar' || o.type === 'bitter' ? r + 3 : 9), 0, 7); ctx.stroke(); ctx.setLineDash([]); }
+  }
+  // trail
+  ctx.strokeStyle = '#6aa0c0'; ctx.lineWidth = 1; ctx.beginPath();
+  trail.forEach(([x, y], i) => i ? ctx.lineTo(sx(x), sy(y)) : ctx.moveTo(sx(x), sy(y))); ctx.stroke();
+  // fly: body + antennae (screen y is flipped, so heading angle negates)
+  ctx.save(); ctx.translate(sx(fly.x), sy(fly.y)); ctx.rotate(-fly.h);
+  ctx.fillStyle = '#eee'; ctx.beginPath(); ctx.ellipse(0, 0, 8, 4, 0, 0, 7); ctx.fill();
+  ctx.strokeStyle = '#eee'; ctx.beginPath(); ctx.moveTo(7, -1); ctx.lineTo(12, -4); ctx.moveTo(7, 1); ctx.lineTo(12, 4); ctx.stroke();
+  ctx.fillStyle = '#c33'; ctx.beginPath(); ctx.arc(5, -2.5, 1.5, 0, 7); ctx.arc(5, 2.5, 1.5, 0, 7); ctx.fill();
+  ctx.restore();
+  requestAnimationFrame(draw);
+}
+
+// ---- plotter export: millimetres, y flipped to SVG's y-down ----
+function svg() {
+  const Y = y => (scene.h - y).toFixed(2);
+  let s = `<svg xmlns="http://www.w3.org/2000/svg" width="${scene.w}mm" height="${scene.h}mm" viewBox="0 0 ${scene.w} ${scene.h}" fill="none" stroke="black" stroke-width="0.3">\n`;
+  s += `<rect x="0" y="0" width="${scene.w}" height="${scene.h}"/>\n`;
+  for (const o of scene.objects) if (o.type === 'sugar' || o.type === 'bitter')
+    s += `<circle cx="${o.x.toFixed(2)}" cy="${Y(o.y)}" r="${o.r}"/>\n`;
+    else s += `<circle cx="${o.x.toFixed(2)}" cy="${Y(o.y)}" r="2"/>\n`;
+  if (trail.length) s += `<polyline points="${trail.map(([x, y]) => x.toFixed(2) + ',' + Y(y)).join(' ')}"/>\n`;
+  s += '</svg>\n';
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([s], { type: 'image/svg+xml' }));
+  a.download = 'flyworld-' + Date.now() + '.svg'; a.click();
+}
+
+onresize = layout; layout(); draw();
+</script>
+</body>
+</html>

@@ -1,0 +1,382 @@
+// flyworld — a 2D arena for flybrain, with a live browser editor.
+//
+// flyworld starts flybrain as a child process and talks to it over pipes:
+//
+//	world -> brain stdin:  "stim <selector> <hz>"  (senses)
+//	brain -> world stdout: "W <t> <group> <n>"     (motor readout, every window)
+//
+// Each brain window advances the world by the same amount of time, so the
+// world runs on the brain's clock: if the brain is slow, the world is too.
+//
+// Coordinates are millimetres, y up, heading in radians (0 = +x, CCW positive).
+package main
+
+import (
+	"bufio"
+	"embed"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"math"
+	"math/rand"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+//go:embed index.html
+var static embed.FS
+
+type Obj struct {
+	ID      int     `json:"id"`
+	Type    string  `json:"type"` // light | odor | sugar | bitter
+	X       float64 `json:"x"`
+	Y       float64 `json:"y"`
+	R       float64 `json:"r"`                 // light/odor: reach; sugar/bitter: patch radius
+	S       float64 `json:"s"`                 // strength, ~1 = normal
+	Channel string  `json:"channel,omitempty"` // odor: ORN type it excites, e.g. ORN_DM1
+}
+
+type Fly struct {
+	X float64 `json:"x"`
+	Y float64 `json:"y"`
+	H float64 `json:"h"`
+}
+
+type Scene struct {
+	W       float64 `json:"w"`
+	H       float64 `json:"h"`
+	Fly     Fly     `json:"fly"`
+	Objects []Obj   `json:"objects"`
+}
+
+// Motor readout groups (selectors use flybrain's "a&b" = a AND b).
+var groups = [][2]string{
+	{"turnL", "DNa02&left"},
+	{"turnR", "DNa02&right"},
+	{"back", "MDN"},
+	{"flee", "DNp01"},
+	{"eat", "ingestion_motor|proboscis_motor"}, // keep last: it closes a window
+}
+
+type World struct {
+	mu      sync.Mutex
+	sc      Scene
+	fly     Fly
+	t       float64
+	omega   float64    // current turn rate, rad/s
+	prevD   [2]float64 // wall distance per eye last tick (looming)
+	motor   map[string]int
+	sense   map[string]int // rate currently applied per selector
+	brain   io.Writer
+	clients map[chan []byte]bool
+
+	speed, turnGain, wander float64
+	turnSign                float64
+}
+
+func main() {
+	addr := flag.String("addr", "localhost:8080", "web editor address")
+	scenePath := flag.String("scene", "scene.json", "scene file (created on save)")
+	brainPath := flag.String("brain", "", "flybrain executable (default: next to flyworld, ../flybrain/flybrain, or $PATH)")
+	memory := flag.String("memory", "", "pass -memory to flybrain: learned memories persist across runs")
+	window := flag.Int("window", 50, "brain readout window = world tick, ms")
+	extra := flag.String("brain-args", "", "extra flybrain flags, space separated")
+	speed := flag.Float64("speed", 10, "walking speed, mm/s (real flies: ~10-20)")
+	turnGain := flag.Float64("turn-gain", 0.4, "rad/s per spike of DNa02 left-right difference per window")
+	turnSign := flag.Float64("turn-sign", 1, "+1: left DNa02 turns left; -1 flips it")
+	wander := flag.Float64("wander", 1.5, "random turning, rad/s (real flies meander)")
+	flag.Parse()
+
+	w := &World{motor: map[string]int{}, sense: map[string]int{}, clients: map[chan []byte]bool{},
+		speed: *speed, turnGain: *turnGain, turnSign: *turnSign, wander: *wander}
+	w.sc = defaultScene()
+	if f, err := os.ReadFile(*scenePath); err == nil {
+		if err := json.Unmarshal(f, &w.sc); err != nil {
+			log.Fatalf("%s: %v", *scenePath, err)
+		}
+		log.Printf("loaded %s", *scenePath)
+	}
+	w.fly = w.sc.Fly
+
+	// start the brain
+	bp := *brainPath
+	if bp == "" {
+		bp = findBrain()
+	}
+	args := []string{"-live", "-q", "-learn", "-window", strconv.Itoa(*window)}
+	for _, g := range groups {
+		args = append(args, "-watch", g[0]+"="+g[1])
+	}
+	if *memory != "" {
+		args = append(args, "-memory", *memory)
+	}
+	args = append(args, strings.Fields(*extra)...)
+	cmd := exec.Command(bp, args...)
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		log.Fatal(err)
+	}
+	go func() { // pass brain logs through, minus the per-tick stim echoes
+		sc := bufio.NewScanner(stderr)
+		for sc.Scan() {
+			if !strings.HasPrefix(sc.Text(), "# stim ->") {
+				fmt.Fprintln(os.Stderr, sc.Text())
+			}
+		}
+	}()
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		log.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		log.Fatalf("starting %s: %v", bp, err)
+	}
+	w.brain = stdin
+	go w.readBrain(stdout, float64(*window)/1000)
+
+	// web editor
+	http.Handle("/", http.FileServer(http.FS(static)))
+	http.HandleFunc("/events", w.events)
+	http.HandleFunc("/scene", func(rw http.ResponseWriter, r *http.Request) {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if r.Method == http.MethodPut { // objects + arena from the editor
+			var sc Scene
+			if err := json.NewDecoder(r.Body).Decode(&sc); err != nil {
+				http.Error(rw, err.Error(), 400)
+				return
+			}
+			w.sc.W, w.sc.H, w.sc.Objects = sc.W, sc.H, sc.Objects
+			w.broadcast("scene", w.sc)
+		}
+		json.NewEncoder(rw).Encode(w.sc)
+	})
+	http.HandleFunc("/fly", func(rw http.ResponseWriter, r *http.Request) {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		json.NewDecoder(r.Body).Decode(&w.fly)
+		w.prevD = [2]float64{}
+	})
+	http.HandleFunc("/save", func(rw http.ResponseWriter, r *http.Request) {
+		w.mu.Lock()
+		sc := w.sc
+		sc.Fly = w.fly
+		w.mu.Unlock()
+		b, _ := json.MarshalIndent(sc, "", "  ")
+		if err := os.WriteFile(*scenePath, b, 0o644); err != nil {
+			http.Error(rw, err.Error(), 500)
+			return
+		}
+		fmt.Fprintf(rw, "saved %s", *scenePath)
+	})
+	log.Printf("flyworld editor: http://%s", *addr)
+	log.Fatal(http.ListenAndServe(*addr, nil))
+}
+
+func findBrain() string {
+	if exe, err := os.Executable(); err == nil {
+		if exe, err = filepath.EvalSymlinks(exe); err == nil {
+			d := filepath.Dir(exe)
+			// next to flyworld, or in a sibling checkout: ../flybrain/flybrain
+			for _, p := range []string{filepath.Join(d, "flybrain"), filepath.Join(d, "..", "flybrain", "flybrain")} {
+				if st, err := os.Stat(p); err == nil && !st.IsDir() {
+					return p
+				}
+			}
+		}
+	}
+	return "flybrain" // from $PATH
+}
+
+func defaultScene() Scene {
+	return Scene{W: 300, H: 200, Fly: Fly{X: 150, Y: 100},
+		Objects: []Obj{
+			{ID: 1, Type: "light", X: 260, Y: 160, R: 150, S: 1},
+			{ID: 2, Type: "odor", X: 60, Y: 50, R: 40, S: 1, Channel: "ORN_DM1"},
+			{ID: 3, Type: "bitter", X: 60, Y: 50, R: 15, S: 1},
+			{ID: 4, Type: "sugar", X: 240, Y: 40, R: 15, S: 1},
+		}}
+}
+
+// readBrain collects one window of motor counts, then advances the world.
+func (w *World) readBrain(r io.Reader, dt float64) {
+	sc := bufio.NewScanner(r)
+	last := groups[len(groups)-1][0]
+	for sc.Scan() {
+		f := strings.Fields(sc.Text())
+		if len(f) != 4 || f[0] != "W" {
+			continue
+		}
+		n, _ := strconv.Atoi(f[3])
+		w.mu.Lock()
+		w.motor[f[2]] = n
+		if f[2] == last {
+			w.t, _ = strconv.ParseFloat(f[1], 64)
+			w.tick(dt)
+		}
+		w.mu.Unlock()
+	}
+	log.Fatal("brain exited")
+}
+
+func (w *World) tick(dt float64) {
+	m, fl := w.motor, &w.fly
+
+	// --- body: motor counts -> movement ---
+	v := 1.0 // flies walk by default
+	switch {
+	case m["flee"] > 0:
+		v = 3
+	case m["back"] > 0:
+		v = -1
+	case m["eat"] > 0:
+		v = 0 // stop to eat
+	}
+	w.omega = w.turnSign*w.turnGain*float64(m["turnL"]-m["turnR"]) + w.wander*rand.NormFloat64()
+	w.omega = math.Max(-6, math.Min(6, w.omega))
+	fl.H = math.Mod(fl.H+w.omega*dt, 2*math.Pi)
+	fl.X = clamp(fl.X+math.Cos(fl.H)*v*w.speed*dt, 1, w.sc.W-1)
+	fl.Y = clamp(fl.Y+math.Sin(fl.H)*v*w.speed*dt, 1, w.sc.H-1)
+
+	// --- senses: world -> stimulation rates ---
+	rate := map[string]float64{}
+	side := [2]string{"left", "right"}
+	sgn := [2]float64{1, -1} // left = +90deg (CCW)
+	for s := 0; s < 2; s++ {
+		// ocelli: lights, each eye looks 50deg off the midline
+		axis := fl.H + sgn[s]*50*math.Pi/180
+		// antennae: 2 mm ahead, 2 mm to the side (exaggerated, real flies ~0.3 mm)
+		ax := fl.X + 2*math.Cos(fl.H) + 2*math.Cos(fl.H+sgn[s]*math.Pi/2)
+		ay := fl.Y + 2*math.Sin(fl.H) + 2*math.Sin(fl.H+sgn[s]*math.Pi/2)
+		for _, o := range w.sc.Objects {
+			switch o.Type {
+			case "light":
+				o.R = math.Max(o.R, 1)
+				d := math.Hypot(o.X-fl.X, o.Y-fl.Y)
+				c := math.Cos(math.Atan2(o.Y-fl.Y, o.X-fl.X) - axis)
+				if c > 0 {
+					rate["ocellar&"+side[s]] += 150 * o.S * c / (1 + sq(d/o.R))
+				}
+			case "odor":
+				if o.Channel == "" {
+					o.Channel = "ORN_DM1"
+				}
+				o.R = math.Max(o.R, 1)
+				d := math.Hypot(o.X-ax, o.Y-ay)
+				rate[o.Channel+"&"+side[s]] += 150 * o.S * math.Exp(-sq(d)/(2*sq(o.R)))
+			}
+		}
+		// looming: how fast the wall ahead of each eye (30deg off midline) approaches
+		D := wallDist(fl.X, fl.Y, fl.H+sgn[s]*30*math.Pi/180, w.sc.W, w.sc.H)
+		if p := w.prevD[s]; p > 0 && D < 60 {
+			rate["LPLC2&"+side[s]] = 40 * math.Max(0, (p-D)/dt) / D // ~ 1/time-to-contact
+		}
+		w.prevD[s] = D
+	}
+	rate["ocellar&center"] = (rate["ocellar&left"] + rate["ocellar&right"]) / 2
+	// self-motion: turning left makes the world sweep front-to-back across the RIGHT eye,
+	// which is what HS cells on that side respond to
+	if w.omega > 0 {
+		rate[`\bHS[ENS]\b&right`] = 40 * w.omega
+	} else {
+		rate[`\bHS[ENS]\b&left`] = -40 * w.omega
+	}
+	// taste underfoot (+ reward dopamine for sugar: the model lacks the gut's reward signal)
+	for _, o := range w.sc.Objects {
+		if math.Hypot(o.X-fl.X, o.Y-fl.Y) > o.R {
+			continue
+		}
+		switch o.Type {
+		case "sugar":
+			rate["sugar/water"] += 100 * o.S
+			rate["PAM"] += 50 * o.S
+		case "bitter":
+			rate["bitter"] += 100 * o.S
+		}
+	}
+
+	// send only what changed; selectors no longer present fall back to 0
+	for k := range w.sense {
+		if _, ok := rate[k]; !ok {
+			rate[k] = 0
+		}
+	}
+	for k, r := range rate {
+		hz := int(math.Min(150, r) + 0.5)
+		if hz != w.sense[k] {
+			fmt.Fprintf(w.brain, "stim %s %d\n", k, hz)
+			w.sense[k] = hz
+		}
+	}
+
+	w.broadcast("tick", map[string]any{"t": w.t, "fly": w.fly, "motor": w.motor, "sense": w.sense})
+}
+
+// wallDist: distance from (x,y) along heading h to the arena boundary.
+func wallDist(x, y, h, W, H float64) float64 {
+	dx, dy := math.Cos(h), math.Sin(h)
+	d := math.Inf(1)
+	if dx > 1e-9 {
+		d = math.Min(d, (W-x)/dx)
+	} else if dx < -1e-9 {
+		d = math.Min(d, -x/dx)
+	}
+	if dy > 1e-9 {
+		d = math.Min(d, (H-y)/dy)
+	} else if dy < -1e-9 {
+		d = math.Min(d, -y/dy)
+	}
+	return math.Max(d, 0.1)
+}
+
+func (w *World) broadcast(event string, v any) {
+	b, _ := json.Marshal(v)
+	msg := []byte("event: " + event + "\ndata: " + string(b) + "\n\n")
+	for c := range w.clients {
+		select {
+		case c <- msg:
+		default: // slow client: drop frame
+		}
+	}
+}
+
+// events streams ticks and scene changes to a browser (server-sent events).
+func (w *World) events(rw http.ResponseWriter, r *http.Request) {
+	fl, ok := rw.(http.Flusher)
+	if !ok {
+		http.Error(rw, "no streaming", 500)
+		return
+	}
+	rw.Header().Set("Content-Type", "text/event-stream")
+	rw.Header().Set("Cache-Control", "no-cache")
+	c := make(chan []byte, 64)
+	w.mu.Lock()
+	w.clients[c] = true
+	w.broadcast("scene", w.sc)
+	w.mu.Unlock()
+	defer func() { w.mu.Lock(); delete(w.clients, c); w.mu.Unlock() }()
+	for {
+		select {
+		case msg := <-c:
+			rw.Write(msg)
+			fl.Flush()
+		case <-r.Context().Done():
+			return
+		}
+	}
+}
+
+func sq(x float64) float64 { return x * x }
+
+func clamp(x, lo, hi float64) float64 { return math.Max(lo, math.Min(hi, x)) }
