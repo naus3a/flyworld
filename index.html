@@ -13,7 +13,15 @@
   #side label { display: block; margin: 4px 0; }
   #side input { width: 120px; font: inherit; background: #222; color: #ddd; border: 1px solid #444; }
   .row { display: flex; align-items: center; gap: 6px; height: 14px; }
-  .row span:first-child { width: 120px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .row span:first-child { width: 110px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .row.click { cursor: pointer; }
+  .row.click:hover span:first-child { color: #fff; text-decoration: underline; }
+  .row.fired .barfg { background: #e8a33d; }
+  .trow { display: flex; align-items: center; gap: 8px; margin: 3px 0; }
+  .trow span { width: 110px; }
+  .trow input { width: 56px; font: inherit; background: #222; color: #ddd; border: 1px solid #444; text-align: right; }
+  #motor { margin-bottom: 4px; }
+  .hint { color: #666; margin-top: 4px; line-height: 1.4; }
   .barbg { flex: 1; height: 6px; background: #262626; }
   .barfg { height: 6px; background: #7ab; }
   canvas { position: fixed; top: 34px; left: 0; }
@@ -33,6 +41,8 @@
   <h3>selected</h3><div id="props">nothing (click an object)</div>
   <h3>senses (Hz → brain)</h3><div id="sense"></div>
   <h3>motor (spikes / window)</h3><div id="motor"></div>
+  <div class="hint">click a name to fire it for 300 ms</div>
+  <h3>thresholds (spikes / window)</h3><div id="thresh"></div>
   <h3>keys</h3>
   <div style="color:#888; line-height:1.5">
     drag: move · shift-drag: duplicate<br>
@@ -72,20 +82,61 @@ const flash = s => { const m = document.getElementById('msg'); m.textContent = s
 const es = new EventSource('/events');
 es.addEventListener('scene', e => {
   const s = JSON.parse(e.data);
-  if (!drag) { scene = s; if (sel) sel = scene.objects.find(o => o.id === sel.id) || null; layout(); showProps(); }
+  if (!drag && thFocus === null) {
+    scene = s;
+    if (sel) sel = scene.objects.find(o => o.id === sel.id) || null;
+    layout(); showProps(); renderThresholds();
+  }
 });
 es.addEventListener('tick', e => {
   const d = JSON.parse(e.data);
   if (!(drag && drag.fly)) fly = d.fly;
   trail.push([fly.x, fly.y]); if (trail.length > 50000) trail.shift();
-  document.getElementById('t').textContent = 'brain time ' + (d.t / 1000).toFixed(1) + ' s';
-  bars('sense', d.sense, 150); bars('motor', d.motor, 10);
+  document.getElementById('t').textContent = 'brain time ' + (d.t / 1000).toFixed(1) + ' s' +
+    (d.v !== undefined ? '   v=' + (d.v > 0 ? '+' : '') + d.v.toFixed(0) : '');
+  bars('sense', d.sense, 150); motorPanel(d.motor);
 });
 
 function bars(id, obj, max) {
   document.getElementById(id).innerHTML = Object.keys(obj).sort().map(n =>
     `<div class="row"><span title="${n}">${n.replace('\\b', '').replace('\\b', '')}</span><span>${obj[n]}</span>` +
     `<div class="barbg"><div class="barfg" style="width:${Math.min(100, 100 * obj[n] / max)}%"></div></div></div>`).join('');
+}
+
+// Motor groups: click the name to fire one by hand, edit the box to change its
+// threshold. Thresholds live in the scene, so S saves them with everything else.
+const FORCE_MS = 300;
+function motorPanel(motor) {
+  const th = scene.thresholds || (scene.thresholds = {});
+  const el = document.getElementById('motor');
+  el.innerHTML = Object.keys(motor).sort().map(n => {
+    const t = th[n], fired = t !== undefined && motor[n] >= t;
+    const scale = t !== undefined ? t : 10;
+    return `<div class="row click ${fired ? 'fired' : ''}" data-g="${n}">` +
+      `<span title="click to fire ${n}">${n}</span><span>${motor[n]}</span>` +
+      `<div class="barbg"><div class="barfg" style="width:${Math.min(100, 100 * motor[n] / scale)}%"></div></div></div>`;
+  }).join('');
+  el.querySelectorAll('.row.click').forEach(r => r.onclick = () => {
+    const g = r.dataset.g, t = th[g];
+    fetch('/force', { method: 'POST', body: JSON.stringify({ group: g, count: t !== undefined ? t : 10, ms: FORCE_MS }) });
+  });
+}
+
+// Thresholds get their own rows: they change rarely, so they are redrawn only
+// when the scene changes, never under the cursor while you are typing.
+let thFocus = null;
+function renderThresholds() {
+  const th = scene.thresholds || (scene.thresholds = {});
+  const el = document.getElementById('thresh');
+  if (thFocus !== null) return;
+  el.innerHTML = Object.keys(th).sort().map(n =>
+    `<div class="trow"><span>${n}</span><input data-th="${n}" value="${th[n]}"></div>`).join('');
+  el.querySelectorAll('input').forEach(i => {
+    i.onchange = () => { th[i.dataset.th] = +i.value || 0; push(); };
+    i.onkeydown = e => e.stopPropagation();          // digits, not hotkeys
+    i.onfocus = () => thFocus = i.dataset.th;
+    i.onblur = () => { thFocus = null; renderThresholds(); };
+  });
 }
 
 // ---- editing ----

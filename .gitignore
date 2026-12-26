@@ -1,3 +1,4 @@
 *.gz
 *.mem
 flyworld
+scene.json

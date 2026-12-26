@@ -51,10 +51,11 @@ type Fly struct {
 }
 
 type Scene struct {
-	W       float64 `json:"w"`
-	H       float64 `json:"h"`
-	Fly     Fly     `json:"fly"`
-	Objects []Obj   `json:"objects"`
+	W       float64        `json:"w"`
+	H       float64        `json:"h"`
+	Fly     Fly            `json:"fly"`
+	Objects []Obj          `json:"objects"`
+	Thresh  map[string]int `json:"thresholds,omitempty"` // per motor group, edited in the browser
 }
 
 // Motor readout groups (selectors use flybrain's "a&b" = a AND b).
@@ -87,7 +88,7 @@ type World struct {
 	adaptTau, adaptTonic    float64
 	fleeSpeed               float64
 	base                    map[string]float64 // adapting baseline per selector
-	thEat, thBack, thFlee   int
+	force                   map[string]*forced
 	holdMs                  float64
 	holdLeft, holdV         float64
 	logTick                 bool
@@ -119,10 +120,10 @@ func main() {
 	flag.Parse()
 
 	w := &World{motor: map[string]int{}, sense: map[string]int{}, base: map[string]float64{},
-		clients: map[chan []byte]bool{},
-		speed:   *speed, turnGain: *turnGain, turnSign: *turnSign, wander: *wander,
+		force: map[string]*forced{}, clients: map[chan []byte]bool{},
+		speed: *speed, turnGain: *turnGain, turnSign: *turnSign, wander: *wander,
 		loomGain: *loomGain, lightGain: *lightGain,
-		thEat: *thEat, thBack: *thBack, thFlee: *thFlee, holdMs: *hold,
+		holdMs:   *hold,
 		adaptTau: *adaptTau, adaptTonic: *adaptTonic, fleeSpeed: *fleeSpeed, logTick: *logTick}
 	for _, g := range regroup {
 		k := strings.Index(g, "=")
@@ -146,6 +147,14 @@ func main() {
 			log.Fatalf("%s: %v", *scenePath, err)
 		}
 		log.Printf("loaded %s", *scenePath)
+	}
+	if w.sc.Thresh == nil {
+		w.sc.Thresh = map[string]int{}
+	}
+	for k, v := range map[string]int{"eat": *thEat, "back": *thBack, "flee": *thFlee} {
+		if _, ok := w.sc.Thresh[k]; !ok { // the scene wins; flags are only defaults
+			w.sc.Thresh[k] = v
+		}
 	}
 	w.fly = w.sc.Fly
 
@@ -189,8 +198,31 @@ func main() {
 	w.brain = stdin
 	go w.readBrain(stdout, float64(*window)/1000)
 
-	// web editor
-	http.Handle("/", http.FileServer(http.FS(static)))
+	// web editor. index.html is embedded in the binary, but a copy on disk wins:
+	// editing the page and reloading the browser then works without a rebuild.
+	page := ""
+	for _, c := range diskPages() {
+		if _, err := os.Stat(c); err == nil {
+			page = c
+			break
+		}
+	}
+	if page != "" {
+		log.Printf("serving %s from disk", page)
+	}
+	http.HandleFunc("/", func(rw http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" && r.URL.Path != "/index.html" {
+			http.NotFound(rw, r)
+			return
+		}
+		if page != "" {
+			http.ServeFile(rw, r, page)
+			return
+		}
+		rw.Header().Set("Content-Type", "text/html; charset=utf-8")
+		b, _ := static.ReadFile("index.html")
+		rw.Write(b)
+	})
 	http.HandleFunc("/events", w.events)
 	http.HandleFunc("/scene", func(rw http.ResponseWriter, r *http.Request) {
 		w.mu.Lock()
@@ -202,6 +234,9 @@ func main() {
 				return
 			}
 			w.sc.W, w.sc.H, w.sc.Objects = sc.W, sc.H, sc.Objects
+			if sc.Thresh != nil {
+				w.sc.Thresh = sc.Thresh
+			}
 			w.broadcast("scene", w.sc)
 		}
 		json.NewEncoder(rw).Encode(w.sc)
@@ -211,6 +246,24 @@ func main() {
 		defer w.mu.Unlock()
 		json.NewDecoder(r.Body).Decode(&w.fly)
 		w.prevD = [2]float64{}
+	})
+	// force: pretend a motor group fired, to test the body without the brain
+	http.HandleFunc("/force", func(rw http.ResponseWriter, r *http.Request) {
+		var f struct {
+			Group string  `json:"group"`
+			Count int     `json:"count"`
+			Ms    float64 `json:"ms"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&f); err != nil || f.Group == "" {
+			http.Error(rw, "want {group,count,ms}", 400)
+			return
+		}
+		if f.Ms <= 0 {
+			f.Ms = 300
+		}
+		w.mu.Lock()
+		w.force[f.Group] = &forced{left: f.Ms, count: f.Count}
+		w.mu.Unlock()
 	})
 	http.HandleFunc("/save", func(rw http.ResponseWriter, r *http.Request) {
 		w.mu.Lock()
@@ -228,10 +281,26 @@ func main() {
 	log.Fatal(http.ListenAndServe(*addr, nil))
 }
 
+type forced struct {
+	left  float64 // ms remaining
+	count int
+}
+
 type multi []string
 
 func (m *multi) String() string     { return strings.Join(*m, ",") }
 func (m *multi) Set(s string) error { *m = append(*m, s); return nil }
+
+// diskPages lists where a live index.html may sit, nearest first.
+func diskPages() []string {
+	out := []string{"index.html"}
+	if exe, err := os.Executable(); err == nil {
+		if exe, err = filepath.EvalSymlinks(exe); err == nil {
+			out = append(out, filepath.Join(filepath.Dir(exe), "index.html"))
+		}
+	}
+	return out
+}
 
 func findBrain() string {
 	if exe, err := os.Executable(); err == nil {
@@ -282,13 +351,25 @@ func (w *World) readBrain(r io.Reader, dt float64) {
 func (w *World) tick(dt float64) {
 	m, fl := w.motor, &w.fly
 
+	// forced groups (from the browser) stand in for real spikes
+	for k, f := range w.force {
+		f.left -= dt * 1000
+		if f.left <= 0 {
+			delete(w.force, k)
+			continue
+		}
+		if m[k] < f.count {
+			m[k] = f.count
+		}
+	}
+
 	// --- body: motor counts -> movement ---
 	// Escaping and backing up are both urgent and can fire at once; whichever
 	// group is further past its own threshold wins, rather than a fixed priority.
 	v := 1.0 // flies walk by default
 	w.holdLeft -= dt * 1000
-	flee := float64(m["flee"]) / float64(max(1, w.thFlee))
-	back := float64(m["back"]) / float64(max(1, w.thBack))
+	flee := float64(m["flee"]) / float64(max(1, w.sc.Thresh["flee"]))
+	back := float64(m["back"]) / float64(max(1, w.sc.Thresh["back"]))
 	switch {
 	case flee >= 1 || back >= 1:
 		// The giant fibre fires a takeoff jump away from the looming object. A
@@ -300,7 +381,7 @@ func (w *World) tick(dt float64) {
 		w.holdV, w.holdLeft = v, w.holdMs
 	case w.holdLeft > 0:
 		v = w.holdV
-	case m["eat"] >= w.thEat:
+	case m["eat"] >= w.sc.Thresh["eat"]:
 		v = 0 // stop to eat
 	}
 	w.omega = w.turnSign*w.turnGain*float64(m["turnL"]-m["turnR"]) + w.wander*rand.NormFloat64()
@@ -421,7 +502,7 @@ func (w *World) tick(dt float64) {
 		}
 		fmt.Fprintln(os.Stderr, b.String())
 	}
-	w.broadcast("tick", map[string]any{"t": w.t, "fly": w.fly, "motor": w.motor, "sense": w.sense})
+	w.broadcast("tick", map[string]any{"t": w.t, "fly": w.fly, "motor": w.motor, "sense": w.sense, "v": v})
 }
 
 // wallDist: distance from (x,y) along heading h to the arena boundary.

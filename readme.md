@@ -23,12 +23,17 @@ flybrain is looked up next to the flyworld executable, then in a sibling checkou
 
 ### The editor
 
+`index.html` is embedded in the binary, so **a copy on disk wins**: edit the page and reload the browser, no rebuild. flyworld logs `serving index.html from disk` at startup when it finds one. Without a copy next to the binary or in the working directory it serves the embedded version, which only changes when you rebuild.
+
+
 - **Drag** objects to move them while the fly runs. **Shift-drag** duplicates.
 - **Mouse wheel** over an object changes its radius; **shift-wheel** changes its strength.
 - **Drag the fly** to place it; **wheel over the fly** rotates it.
 - Keys: `1` lamp, `2` odor, `3` sugar, `4` bitter (added at the cursor), `D` duplicate selected, `Del` delete, `S` save scene, `C` clear trail, `E` export SVG.
 - Click an object to edit its numbers in the side panel; for odors, `channel` is the ORN type it excites (default `ORN_DM1`).
 - The side panel shows live **senses** (Hz sent to the brain) and **motor** counts.
+- **Click a motor group's name** to fire it by hand for 300 ms — test the body without waiting for the brain to cooperate. The bar turns orange whenever a group is over its threshold, forced or real.
+- **Edit a threshold in the box** next to `back`, `flee` and `eat`. It takes effect on the next tick and is saved with the scene, so `-back-th` and friends are only defaults for a scene that has none.
 - **Export SVG** writes arena, patches and the fly's trail in real millimetres: ready for a pen plotter.
 
 Scenes are JSON (`-scene`, default `scene.json`), plain enough to diff in git.
@@ -73,7 +78,9 @@ A threshold is spikes per window for the whole group, so it depends on how many 
 
     ./flyworld -log 2>&1 | grep -o 'back=[0-9]*' | sort -t= -k2 -n | uniq -c
 
-Put the threshold above the resting chatter and below the peaks.
+Put the threshold above the resting chatter and below the peaks. Easier still: edit the box in the side panel while watching the fly, then press `S`.
+
+A saved scene carries its thresholds, and they win over the flags. Delete the `thresholds` block from the JSON to go back to flag defaults.
 
 **The default groups are guesses, and the connectome can overrule them.** `-group name=selector` re-points any of `turnL turnR back flee eat` at different neurons, or adds a group of your own, without recompiling:
 
