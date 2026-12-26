@@ -43,6 +43,8 @@
   <h3>motor (spikes / window)</h3><div id="motor"></div>
   <div class="hint">click a name to fire it for 300 ms</div>
   <h3>thresholds (spikes / window)</h3><div id="thresh"></div>
+  <h3>body</h3><div id="body"></div>
+  <div class="hint">flee_speed: + sprints forward, &minus; retreats. &times; walking speed</div>
   <h3>keys</h3>
   <div style="color:#888; line-height:1.5">
     drag: move · shift-drag: duplicate<br>
@@ -85,7 +87,7 @@ es.addEventListener('scene', e => {
   if (!drag && thFocus === null) {
     scene = s;
     if (sel) sel = scene.objects.find(o => o.id === sel.id) || null;
-    layout(); showProps(); renderThresholds();
+    layout(); showProps(); renderPanels();
   }
 });
 es.addEventListener('tick', e => {
@@ -122,21 +124,24 @@ function motorPanel(motor) {
   });
 }
 
-// Thresholds get their own rows: they change rarely, so they are redrawn only
-// when the scene changes, never under the cursor while you are typing.
+// Editable numbers get their own rows: they change rarely, so they are redrawn
+// only when the scene changes, never under the cursor while you are typing.
 let thFocus = null;
-function renderThresholds() {
-  const th = scene.thresholds || (scene.thresholds = {});
-  const el = document.getElementById('thresh');
+function renderNums(elId, obj, round) {
   if (thFocus !== null) return;
-  el.innerHTML = Object.keys(th).sort().map(n =>
-    `<div class="trow"><span>${n}</span><input data-th="${n}" value="${th[n]}"></div>`).join('');
+  const el = document.getElementById(elId);
+  el.innerHTML = Object.keys(obj).sort().map(n =>
+    `<div class="trow"><span>${n}</span><input data-k="${n}" value="${obj[n]}"></div>`).join('');
   el.querySelectorAll('input').forEach(i => {
-    i.onchange = () => { th[i.dataset.th] = +i.value || 0; push(); };
+    i.onchange = () => { const v = +i.value || 0; obj[i.dataset.k] = round ? Math.round(v) : v; push(); };
     i.onkeydown = e => e.stopPropagation();          // digits, not hotkeys
-    i.onfocus = () => thFocus = i.dataset.th;
-    i.onblur = () => { thFocus = null; renderThresholds(); };
+    i.onfocus = () => thFocus = elId + i.dataset.k;
+    i.onblur = () => { thFocus = null; renderPanels(); };
   });
+}
+function renderPanels() {
+  renderNums('thresh', scene.thresholds || (scene.thresholds = {}), true);
+  renderNums('body', scene.body || (scene.body = {}), false);
 }
 
 // ---- editing ----

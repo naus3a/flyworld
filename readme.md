@@ -33,7 +33,7 @@ flybrain is looked up next to the flyworld executable, then in a sibling checkou
 - Click an object to edit its numbers in the side panel; for odors, `channel` is the ORN type it excites (default `ORN_DM1`).
 - The side panel shows live **senses** (Hz sent to the brain) and **motor** counts.
 - **Click a motor group's name** to fire it by hand for 300 ms — test the body without waiting for the brain to cooperate. The bar turns orange whenever a group is over its threshold, forced or real.
-- **Edit a threshold in the box** next to `back`, `flee` and `eat`. It takes effect on the next tick and is saved with the scene, so `-back-th` and friends are only defaults for a scene that has none.
+- **Edit thresholds and body settings** in their own sections below the motor bars. Changes take effect on the next tick and are saved with the scene, so the matching flags are only defaults for a scene that has none.
 - **Export SVG** writes arena, patches and the fly's trail in real millimetres: ready for a pen plotter.
 
 Scenes are JSON (`-scene`, default `scene.json`), plain enough to diff in git.
@@ -66,7 +66,7 @@ Measured with a motionless fly facing a steady lamp: `ocellar&left` 77 → 24 Hz
 
 Walks forward by default at `-speed` mm/s. Stops to eat, backs up, or bolts when the matching group's spikes per window cross its threshold (`-eat-th`, `-back-th`, `-flee-th`) — a single stray spike should not change what the fly is doing. When escape and reverse fire at once, whichever is further past its own threshold wins; neither has fixed priority. Both are ballistic: once triggered they persist for `-hold` ms instead of being re-decided every window.
 
-An escape is a **fast retreat**, not a sprint: the giant fibre fires a takeoff jump away from the looming object, and a walking body cannot jump, so `-flee-speed` defaults to −3. Set it positive if you want the fly to charge instead.
+What an escape *means* for a walking body is a judgement call, so it is a setting: `flee_speed`, in the **body** section of the side panel, in units of walking speed. Positive (the default, +3) sprints forward — the giant fibre as an accelerator. Negative retreats from whatever is ahead. Either way `back` still reverses when it wins, so with a positive `flee_speed` the two do different things and can be told apart. Like thresholds it lives in the scene, and `-flee-speed` is only the default for a scene without one.
 
 ### Thresholds
 
@@ -116,7 +116,7 @@ Whether left DNa02 really means "turn left" in this model is still unverified, a
 | `-adapt-tau` | 400 | Sensory adaptation time constant, ms (0 = off) |
 | `-adapt-tonic` | 0.2 | Fraction of a steady stimulus that survives adaptation (0 = pure change detector) |
 | `-eat-th`, `-back-th`, `-flee-th` | 20, 25, 15 | Spikes per window needed to stop, reverse, bolt |
-| `-flee-speed` | -3 | Body speed during an escape, in units of `-speed` |
+| `-flee-speed` | 3 | Body speed during an escape, in units of `-speed`; editable in the panel as `flee_speed` |
 | `-hold` | 250 | How long an escape or reversal persists, ms |
 | `-group name=sel` | | Override or add a motor readout group (repeatable) |
 | `-log` | off | Print every tick to stderr: time, position, speed, motor counts, non-zero senses |

@@ -51,11 +51,12 @@ type Fly struct {
 }
 
 type Scene struct {
-	W       float64        `json:"w"`
-	H       float64        `json:"h"`
-	Fly     Fly            `json:"fly"`
-	Objects []Obj          `json:"objects"`
-	Thresh  map[string]int `json:"thresholds,omitempty"` // per motor group, edited in the browser
+	W       float64            `json:"w"`
+	H       float64            `json:"h"`
+	Fly     Fly                `json:"fly"`
+	Objects []Obj              `json:"objects"`
+	Thresh  map[string]int     `json:"thresholds,omitempty"` // per motor group, edited in the browser
+	Body    map[string]float64 `json:"body,omitempty"`       // body parameters, edited in the browser
 }
 
 // Motor readout groups (selectors use flybrain's "a&b" = a AND b).
@@ -86,7 +87,6 @@ type World struct {
 	turnSign                float64
 	loomGain, lightGain     float64
 	adaptTau, adaptTonic    float64
-	fleeSpeed               float64
 	base                    map[string]float64 // adapting baseline per selector
 	force                   map[string]*forced
 	holdMs                  float64
@@ -110,7 +110,7 @@ func main() {
 	thEat := flag.Int("eat-th", 20, "spikes per window of ingestion/proboscis motor before the fly stops to eat")
 	thBack := flag.Int("back-th", 25, "spikes per window of the back group before the fly reverses")
 	thFlee := flag.Int("flee-th", 15, "spikes per window of the flee group before the fly bolts")
-	fleeSpeed := flag.Float64("flee-speed", -3, "body speed during an escape, in units of -speed (negative = away from whatever is in front)")
+	fleeSpeed := flag.Float64("flee-speed", 3, "body speed during an escape, in units of -speed: positive sprints forward, negative retreats")
 	hold := flag.Float64("hold", 250, "once escaping or backing up, keep doing it for this long, ms (actions are ballistic, not re-decided every window)")
 	adaptTau := flag.Float64("adapt-tau", 400, "sensory adaptation time constant, ms (0 = no adaptation)")
 	adaptTonic := flag.Float64("adapt-tonic", 0.2, "fraction of a steady stimulus that survives adaptation")
@@ -124,7 +124,7 @@ func main() {
 		speed: *speed, turnGain: *turnGain, turnSign: *turnSign, wander: *wander,
 		loomGain: *loomGain, lightGain: *lightGain,
 		holdMs:   *hold,
-		adaptTau: *adaptTau, adaptTonic: *adaptTonic, fleeSpeed: *fleeSpeed, logTick: *logTick}
+		adaptTau: *adaptTau, adaptTonic: *adaptTonic, logTick: *logTick}
 	for _, g := range regroup {
 		k := strings.Index(g, "=")
 		if k < 1 {
@@ -155,6 +155,12 @@ func main() {
 		if _, ok := w.sc.Thresh[k]; !ok { // the scene wins; flags are only defaults
 			w.sc.Thresh[k] = v
 		}
+	}
+	if w.sc.Body == nil {
+		w.sc.Body = map[string]float64{}
+	}
+	if _, ok := w.sc.Body["flee_speed"]; !ok {
+		w.sc.Body["flee_speed"] = *fleeSpeed
 	}
 	w.fly = w.sc.Fly
 
@@ -236,6 +242,9 @@ func main() {
 			w.sc.W, w.sc.H, w.sc.Objects = sc.W, sc.H, sc.Objects
 			if sc.Thresh != nil {
 				w.sc.Thresh = sc.Thresh
+			}
+			if sc.Body != nil {
+				w.sc.Body = sc.Body
 			}
 			w.broadcast("scene", w.sc)
 		}
@@ -372,9 +381,9 @@ func (w *World) tick(dt float64) {
 	back := float64(m["back"]) / float64(max(1, w.sc.Thresh["back"]))
 	switch {
 	case flee >= 1 || back >= 1:
-		// The giant fibre fires a takeoff jump away from the looming object. A
-		// walking body cannot jump, so an escape is a fast retreat instead.
-		v = w.fleeSpeed
+		// flee_speed decides what an escape means for a walking body: positive
+		// sprints away from whatever is behind, negative retreats from what is ahead.
+		v = w.sc.Body["flee_speed"]
 		if back > flee {
 			v = -1
 		}
