@@ -81,6 +81,7 @@ type World struct {
 	motor   map[string]int
 	sense   map[string]int // rate currently applied per selector
 	brain   io.Writer
+	memFile string
 	clients map[chan []byte]bool
 
 	speed, turnGain, wander float64
@@ -202,6 +203,7 @@ func main() {
 		log.Fatalf("starting %s: %v", bp, err)
 	}
 	w.brain = stdin
+	w.memFile = *memory
 	go w.readBrain(stdout, float64(*window)/1000)
 
 	// web editor. index.html is embedded in the binary, but a copy on disk wins:
@@ -274,17 +276,40 @@ func main() {
 		w.force[f.Group] = &forced{left: f.Ms, count: f.Count}
 		w.mu.Unlock()
 	})
+	// save: the world, and the fly's memories with it
 	http.HandleFunc("/save", func(rw http.ResponseWriter, r *http.Request) {
 		w.mu.Lock()
 		sc := w.sc
 		sc.Fly = w.fly
+		if w.memFile != "" {
+			fmt.Fprintf(w.brain, "save %s\n", w.memFile)
+		}
 		w.mu.Unlock()
 		b, _ := json.MarshalIndent(sc, "", "  ")
 		if err := os.WriteFile(*scenePath, b, 0o644); err != nil {
 			http.Error(rw, err.Error(), 500)
 			return
 		}
-		fmt.Fprintf(rw, "saved %s", *scenePath)
+		if w.memFile != "" {
+			fmt.Fprintf(rw, "saved %s + %s", *scenePath, w.memFile)
+			return
+		}
+		fmt.Fprintf(rw, "saved %s (no -memory, so nothing learned was kept)", *scenePath)
+	})
+
+	// brain: send a raw flybrain command. Replies go to flyworld's stderr,
+	// not back here, so watch the terminal for the answer.
+	http.HandleFunc("/brain", func(rw http.ResponseWriter, r *http.Request) {
+		line, err := io.ReadAll(io.LimitReader(r.Body, 4096))
+		cmd := strings.TrimSpace(string(line))
+		if err != nil || cmd == "" {
+			http.Error(rw, "want a command line in the body", 400)
+			return
+		}
+		w.mu.Lock()
+		fmt.Fprintln(w.brain, cmd)
+		w.mu.Unlock()
+		fmt.Fprintf(rw, "sent: %s", cmd)
 	})
 	log.Printf("flyworld editor: http://%s", *addr)
 	log.Fatal(http.ListenAndServe(*addr, nil))
