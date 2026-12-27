@@ -83,7 +83,7 @@ Each sense keeps a baseline that chases the raw stimulus with time constant `-ad
 
 Measured with a motionless fly facing a steady lamp: `ocellar&left` 77 → 24 Hz over 800 ms, settling at 15 Hz (0.2 × 77). Turn the fly away and it goes to 0; turn back and the full transient returns.
 
-`LPLC2` and `HS` are exempt — they are already change detectors, and adapting them would differentiate twice. `PAM` is exempt because it is our reward injection, not a sense.
+Exempt from adaptation: `LPLC2` and `HS`, which are already change detectors (adapting them would differentiate twice); `PAM`, which is our reward injection rather than a sense; and **taste** (`sugar/water`, `bitter`), because a fly standing in food does not stop tasting it, and an aversive signal that fades cannot condition anything. Adapting taste drops the feeding drive about fivefold and `eat` never reaches its threshold.
 
 **On speed:** cost tracks how many neurons are awake, and a neuron with any stimulation rate at all stays awake. So adapting to a tonic floor only buys what the quieter downstream saves (about 25% on a test brain), while adapting all the way to zero is free — a fly in an unchanging world stops costing anything. `-adapt-tonic 0` makes every sense a pure change detector and is the setting to try if you need the speed.
 

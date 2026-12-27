@@ -601,11 +601,12 @@ func (w *World) tick(dt float64) {
 	// in steady light stops driving its eye at all.
 	//
 	// Skipped for LPLC2 and HS, which are already change detectors (adapting them
-	// would differentiate twice), and for PAM, which is our reward injection
-	// rather than a sense.
+	// would differentiate twice), for PAM, which is our reward injection rather
+	// than a sense, and for taste: a fly standing in food does not stop tasting
+	// it, and an aversive signal that fades away cannot condition anything.
 	if w.adaptTau > 0 {
 		for k, raw := range rate {
-			if strings.Contains(k, "LPLC2") || strings.Contains(k, "HS[") || strings.HasPrefix(k, "PAM") {
+			if unadapted(k) {
 				continue
 			}
 			base := w.base[k]
@@ -750,6 +751,19 @@ func (w *World) events(rw http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+}
+
+// unadapted: senses that report a steady level rather than a change.
+func unadapted(sel string) bool {
+	switch {
+	case strings.Contains(sel, "LPLC2"), strings.Contains(sel, "HS["): // already change detectors
+		return true
+	case strings.HasPrefix(sel, "PAM"): // reward injection, not a sense
+		return true
+	case strings.Contains(sel, "sugar/water"), strings.Contains(sel, "bitter"): // contact chemosensation
+		return true
+	}
+	return false
 }
 
 func sq(x float64) float64 { return x * x }
