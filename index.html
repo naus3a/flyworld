@@ -8,6 +8,8 @@
   #bar { position: fixed; top: 0; left: 0; right: 0; padding: 6px 10px; background: #1b1b1b; border-bottom: 1px solid #333; }
   #bar button { font: inherit; background: #2a2a2a; color: #ddd; border: 1px solid #444; padding: 3px 8px; cursor: pointer; }
   #bar button:hover { background: #3a3a3a; }
+  #bar button.on { background: #7a5a2a; border-color: #c98; color: #fff; }
+  #bar label { color: #aaa; }
   #side { position: fixed; top: 34px; right: 0; width: 230px; bottom: 0; padding: 10px; background: #161616; border-left: 1px solid #333; overflow: auto; }
   #side h3 { margin: 12px 0 4px; color: #888; font-size: 11px; text-transform: uppercase; }
   #side label { display: block; margin: 4px 0; }
@@ -32,6 +34,8 @@
 <div id="bar">
   add at cursor: <button data-add="light">1 light</button> <button data-add="odor">2 odor</button>
   <button data-add="sugar">3 sugar</button> <button data-add="bitter">4 bitter</button>
+  &nbsp;| <button id="wall">W draw wall</button>
+  <label style="margin-left:6px"><input type="checkbox" id="border" checked> border walls</label>
   &nbsp;| <button id="save">S save</button> <button id="clear">C clear trail</button> <button id="svg">E export svg</button>
   <span id="msg"></span>
 </div>
@@ -45,19 +49,27 @@
   <h3>thresholds (spikes / window)</h3><div id="thresh"></div>
   <h3>body</h3><div id="body"></div>
   <div class="hint">flee_speed: + sprints forward, &minus; retreats. &times; walking speed</div>
+  <h3>brain command</h3>
+  <input id="cmd" placeholder="mem / upstream MDN / save f.mem" style="width:210px;font:inherit;background:#222;color:#ddd;border:1px solid #444">
+  <div class="hint">enter sends it · answers appear in the terminal</div>
+
   <h3>keys</h3>
   <div style="color:#888; line-height:1.5">
     drag: move · shift-drag: duplicate<br>
     wheel: radius · shift-wheel: strength<br>
     wheel on fly: rotate it<br>
     D: duplicate · Del: delete<br>
+    W: wall mode, drag to draw<br>
+    &nbsp;&nbsp;shift: straight · ends snap together<br>
+    &nbsp;&nbsp;Esc: exit, then click a wall to select<br>
     1-4: add · S save · C clear · E svg
   </div>
 </div>
 <script>
 const COL = { light: '#ffd84a', odor: '#b07cff', sugar: '#4fd16b', bitter: '#ff5a4a' };
 const cv = document.getElementById('c'), ctx = cv.getContext('2d');
-let scene = { w: 300, h: 200, objects: [] }, fly = { x: 150, y: 100, h: 0 };
+let scene = { w: 300, h: 200, objects: [], walls: [] }, fly = { x: 150, y: 100, h: 0 };
+let wallMode = false, drawing = null, selWall = null;
 let trail = [], sel = null, drag = null, mouse = { x: 0, y: 0 }, k = 1, ox = 0, oy = 0;
 
 // ---- coordinates: world mm, y up  <->  screen px ----
@@ -87,6 +99,8 @@ es.addEventListener('scene', e => {
   if (!drag && thFocus === null) {
     scene = s;
     if (sel) sel = scene.objects.find(o => o.id === sel.id) || null;
+    if (!scene.walls) scene.walls = [];
+    document.getElementById('border').checked = scene.border !== false;
     layout(); showProps(); renderPanels();
   }
 });
@@ -146,6 +160,29 @@ function renderPanels() {
 
 // ---- editing ----
 const nextId = () => scene.objects.reduce((m, o) => Math.max(m, o.id), 0) + 1;
+const nextWallId = () => scene.walls.reduce((m, o) => Math.max(m, o.id), 0) + 1;
+// snap: world coords for a cursor position, pulled onto a nearby wall endpoint
+// so chained segments meet exactly.
+function snap(px, py) {
+  let best = null, bd = 8;
+  for (const w of scene.walls || [])
+    for (const [x, y] of [[w.x1, w.y1], [w.x2, w.y2]]) {
+      const d = Math.hypot(px - sx(x), py - sy(y));
+      if (d < bd) { best = { x, y }; bd = d; }
+    }
+  return best || { x: wx(px), y: wy(py) };
+}
+function hitWall(px, py) {                 // nearest wall within 6 px of the cursor
+  let best = null, bd = 6;
+  for (const w of scene.walls || []) {
+    const ax = sx(w.x1), ay = sy(w.y1), bx = sx(w.x2), by = sy(w.y2);
+    const ex = bx - ax, ey = by - ay, l2 = ex * ex + ey * ey;
+    const t = l2 < 1e-9 ? 0 : Math.max(0, Math.min(1, ((px - ax) * ex + (py - ay) * ey) / l2));
+    const d = Math.hypot(px - (ax + t * ex), py - (ay + t * ey));
+    if (d < bd) { best = w; bd = d; }
+  }
+  return best;
+}
 function add(type, x, y) {
   const o = { id: nextId(), type, x, y, s: 1, r: { light: 150, odor: 40, sugar: 15, bitter: 15 }[type] };
   if (type === 'odor') o.channel = 'ORN_DM1';
@@ -164,6 +201,14 @@ function hit(px, py) {                 // object under the cursor (patches by ar
 const onFly = (px, py) => Math.hypot(sx(fly.x) - px, sy(fly.y) - py) < 12;
 
 cv.onmousedown = e => {
+  if (wallMode) {                                     // every click starts a vertex
+    const p = snap(e.offsetX, e.offsetY);
+    drawing = { x1: p.x, y1: p.y, x2: p.x, y2: p.y };
+    return;
+  }
+  const hw = hitWall(e.offsetX, e.offsetY);           // out of wall mode: click to select
+  if (hw) { selWall = hw; sel = null; drag = null; showProps(); return; }
+  selWall = null;
   const o = hit(e.offsetX, e.offsetY);
   if (onFly(e.offsetX, e.offsetY) && !o) { drag = { fly: true }; return; }
   sel = o; showProps();
@@ -172,11 +217,29 @@ cv.onmousedown = e => {
 };
 cv.onmousemove = e => {
   mouse = { x: wx(e.offsetX), y: wy(e.offsetY) };
+  if (drawing) {
+    const p = snap(e.offsetX, e.offsetY);
+    drawing.x2 = p.x; drawing.y2 = p.y;
+    if (e.shiftKey) {                                  // shift: hold it horizontal or vertical
+      if (Math.abs(drawing.x2 - drawing.x1) > Math.abs(drawing.y2 - drawing.y1)) drawing.y2 = drawing.y1;
+      else drawing.x2 = drawing.x1;
+    }
+    return;
+  }
   if (!drag) return;
   if (drag.fly) { fly.x = mouse.x; fly.y = mouse.y; moveFly(); return; }
   drag.o.x = mouse.x - drag.dx; drag.o.y = mouse.y - drag.dy; push(); showProps();
 };
-onmouseup = () => { drag = null; };
+onmouseup = () => {
+  if (drawing) {
+    const d = drawing; drawing = null;
+    if (Math.hypot(d.x2 - d.x1, d.y2 - d.y1) > 2) {    // ignore an accidental click
+      scene.walls.push({ id: nextWallId(), ...d });
+      push();
+    }
+  }
+  drag = null;
+};
 cv.onwheel = e => {
   e.preventDefault();
   const f = e.deltaY < 0 ? 1.1 : 1 / 1.1;
@@ -189,6 +252,11 @@ onkeydown = e => {
   if (e.target.tagName === 'INPUT') return;
   const key = e.key.toLowerCase();
   const types = { 1: 'light', 2: 'odor', 3: 'sugar', 4: 'bitter' };
+  if (key === 'w') { setWallMode(!wallMode); return; }
+  if (e.key === 'Escape') { setWallMode(false); selWall = null; return; }
+  if ((key === 'delete' || key === 'backspace') && selWall) {
+    scene.walls = scene.walls.filter(w => w !== selWall); selWall = null; push(); showProps(); return;
+  }
   if (types[key]) add(types[key], mouse.x, mouse.y);
   else if ((key === 'delete' || key === 'backspace') && sel) { scene.objects = scene.objects.filter(o => o !== sel); sel = null; push(); showProps(); }
   else if (key === 'd' && sel) { sel = dup(sel, mouse.x, mouse.y); showProps(); }
@@ -198,6 +266,21 @@ onkeydown = e => {
 };
 document.querySelectorAll('[data-add]').forEach(b => b.onclick = () => add(b.dataset.add, scene.w / 2, scene.h / 2));
 document.getElementById('save').onclick = save;
+const wallBtn = document.getElementById('wall');
+function setWallMode(on) {
+  wallMode = on; drawing = null;
+  wallBtn.classList.toggle('on', on);
+  cv.style.cursor = on ? 'crosshair' : 'default';
+}
+wallBtn.onclick = () => setWallMode(!wallMode);
+document.getElementById('border').onchange = e => { scene.border = e.target.checked; push(); };
+const cmd = document.getElementById('cmd');
+cmd.onkeydown = e => {
+  e.stopPropagation();                               // digits and letters, not hotkeys
+  if (e.key !== 'Enter' || !cmd.value.trim()) return;
+  fetch('/brain', { method: 'POST', body: cmd.value }).then(r => r.text()).then(flash);
+  cmd.value = '';
+};
 document.getElementById('clear').onclick = () => trail = [];
 document.getElementById('svg').onclick = svg;
 function save() { fetch('/save', { method: 'POST' }).then(r => r.text()).then(flash); }
@@ -218,7 +301,10 @@ function showProps() {
 function draw() {
   ctx.fillStyle = '#111'; ctx.fillRect(0, 0, cv.width, cv.height);
   ctx.fillStyle = '#181818'; ctx.strokeStyle = '#555';
-  ctx.fillRect(sx(0), sy(scene.h), scene.w * k, scene.h * k); ctx.strokeRect(sx(0), sy(scene.h), scene.w * k, scene.h * k);
+  ctx.fillRect(sx(0), sy(scene.h), scene.w * k, scene.h * k);
+  ctx.setLineDash(scene.border === false ? [4, 4] : []);
+  ctx.strokeRect(sx(0), sy(scene.h), scene.w * k, scene.h * k);
+  ctx.setLineDash([]);
   for (const o of scene.objects) {
     const c = COL[o.type], x = sx(o.x), y = sy(o.y), r = o.r * k;
     if (o.type === 'light' || o.type === 'odor') {
@@ -233,9 +319,29 @@ function draw() {
     }
     if (o === sel) { ctx.strokeStyle = '#fff'; ctx.setLineDash([3, 3]); ctx.beginPath(); ctx.arc(x, y, Math.max(9, o.type === 'sugar' || o.type === 'bitter' ? r + 3 : 9), 0, 7); ctx.stroke(); ctx.setLineDash([]); }
   }
+  // walls
+  ctx.lineCap = 'round';
+  for (const w of scene.walls || []) {
+    ctx.strokeStyle = w === selWall ? '#fff' : '#8d8d8d';
+    ctx.lineWidth = w === selWall ? 5 : 3;
+    ctx.beginPath(); ctx.moveTo(sx(w.x1), sy(w.y1)); ctx.lineTo(sx(w.x2), sy(w.y2)); ctx.stroke();
+  }
+  if (drawing) {
+    ctx.strokeStyle = '#ffd84a'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(sx(drawing.x1), sy(drawing.y1)); ctx.lineTo(sx(drawing.x2), sy(drawing.y2)); ctx.stroke();
+  }
+  ctx.lineCap = 'butt';
+
   // trail
   ctx.strokeStyle = '#6aa0c0'; ctx.lineWidth = 1; ctx.beginPath();
-  trail.forEach(([x, y], i) => i ? ctx.lineTo(sx(x), sy(y)) : ctx.moveTo(sx(x), sy(y))); ctx.stroke();
+  let prev = null;
+  for (const [x, y] of trail) {                        // break the line where the fly wrapped
+    if (prev && Math.hypot(x - prev[0], y - prev[1]) > Math.min(scene.w, scene.h) / 2) ctx.moveTo(sx(x), sy(y));
+    else if (prev) ctx.lineTo(sx(x), sy(y));
+    else ctx.moveTo(sx(x), sy(y));
+    prev = [x, y];
+  }
+  ctx.stroke();
   // fly: body + antennae (screen y is flipped, so heading angle negates)
   ctx.save(); ctx.translate(sx(fly.x), sy(fly.y)); ctx.rotate(-fly.h);
   ctx.fillStyle = '#eee'; ctx.beginPath(); ctx.ellipse(0, 0, 8, 4, 0, 0, 7); ctx.fill();
@@ -253,6 +359,8 @@ function svg() {
   for (const o of scene.objects) if (o.type === 'sugar' || o.type === 'bitter')
     s += `<circle cx="${o.x.toFixed(2)}" cy="${Y(o.y)}" r="${o.r}"/>\n`;
     else s += `<circle cx="${o.x.toFixed(2)}" cy="${Y(o.y)}" r="2"/>\n`;
+  for (const w of scene.walls || [])
+    s += `<line x1="${w.x1.toFixed(2)}" y1="${Y(w.y1)}" x2="${w.x2.toFixed(2)}" y2="${Y(w.y2)}" stroke-width="1"/>\n`;
   if (trail.length) s += `<polyline points="${trail.map(([x, y]) => x.toFixed(2) + ',' + Y(y)).join(' ')}"/>\n`;
   s += '</svg>\n';
   const a = document.createElement('a');

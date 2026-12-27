@@ -44,6 +44,15 @@ type Obj struct {
 	Channel string  `json:"channel,omitempty"` // odor: ORN type it excites, e.g. ORN_DM1
 }
 
+// Wall is a line segment the fly cannot walk through.
+type Wall struct {
+	ID int     `json:"id"`
+	X1 float64 `json:"x1"`
+	Y1 float64 `json:"y1"`
+	X2 float64 `json:"x2"`
+	Y2 float64 `json:"y2"`
+}
+
 type Fly struct {
 	X float64 `json:"x"`
 	Y float64 `json:"y"`
@@ -55,8 +64,32 @@ type Scene struct {
 	H       float64            `json:"h"`
 	Fly     Fly                `json:"fly"`
 	Objects []Obj              `json:"objects"`
+	Walls   []Wall             `json:"walls,omitempty"`      // interior walls, drawn in the browser
+	Border  *bool              `json:"border,omitempty"`     // nil or true: arena edges are walls; false: the world wraps
 	Thresh  map[string]int     `json:"thresholds,omitempty"` // per motor group, edited in the browser
 	Body    map[string]float64 `json:"body,omitempty"`       // body parameters, edited in the browser
+}
+
+// border reports whether the arena edges are solid. With no border the world is
+// a torus: walk off one side and come back on the other.
+func (w *World) border() bool { return w.sc.Border == nil || *w.sc.Border }
+
+// dxy is the vector from a to b, taking the short way round when the world wraps.
+func (w *World) dxy(ax, ay, bx, by float64) (float64, float64) {
+	dx, dy := bx-ax, by-ay
+	if !w.border() {
+		if dx > w.sc.W/2 {
+			dx -= w.sc.W
+		} else if dx < -w.sc.W/2 {
+			dx += w.sc.W
+		}
+		if dy > w.sc.H/2 {
+			dy -= w.sc.H
+		} else if dy < -w.sc.H/2 {
+			dy += w.sc.H
+		}
+	}
+	return dx, dy
 }
 
 // Motor readout groups (selectors use flybrain's "a&b" = a AND b).
@@ -224,6 +257,7 @@ func main() {
 			return
 		}
 		if page != "" {
+			rw.Header().Set("Cache-Control", "no-store") // edit, reload, see it
 			http.ServeFile(rw, r, page)
 			return
 		}
@@ -242,6 +276,7 @@ func main() {
 				return
 			}
 			w.sc.W, w.sc.H, w.sc.Objects = sc.W, sc.H, sc.Objects
+			w.sc.Walls, w.sc.Border = sc.Walls, sc.Border
 			if sc.Thresh != nil {
 				w.sc.Thresh = sc.Thresh
 			}
@@ -421,8 +456,16 @@ func (w *World) tick(dt float64) {
 	w.omega = w.turnSign*w.turnGain*float64(m["turnL"]-m["turnR"]) + w.wander*rand.NormFloat64()
 	w.omega = math.Max(-6, math.Min(6, w.omega))
 	fl.H = math.Mod(fl.H+w.omega*dt, 2*math.Pi)
-	fl.X = clamp(fl.X+math.Cos(fl.H)*v*w.speed*dt, 1, w.sc.W-1)
-	fl.Y = clamp(fl.Y+math.Sin(fl.H)*v*w.speed*dt, 1, w.sc.H-1)
+	nx := fl.X + math.Cos(fl.H)*v*w.speed*dt
+	ny := fl.Y + math.Sin(fl.H)*v*w.speed*dt
+	if !w.crosses(fl.X, fl.Y, nx, ny) { // an interior wall stops the body dead
+		fl.X, fl.Y = nx, ny
+	}
+	if w.border() {
+		fl.X, fl.Y = clamp(fl.X, 1, w.sc.W-1), clamp(fl.Y, 1, w.sc.H-1)
+	} else {
+		fl.X, fl.Y = wrap(fl.X, w.sc.W), wrap(fl.Y, w.sc.H)
+	}
 
 	// --- senses: world -> stimulation rates ---
 	rate := map[string]float64{}
@@ -438,8 +481,9 @@ func (w *World) tick(dt float64) {
 			switch o.Type {
 			case "light":
 				o.R = math.Max(o.R, 1)
-				d := math.Hypot(o.X-fl.X, o.Y-fl.Y)
-				c := math.Cos(math.Atan2(o.Y-fl.Y, o.X-fl.X) - axis)
+				ox, oy := w.dxy(fl.X, fl.Y, o.X, o.Y)
+				d := math.Hypot(ox, oy)
+				c := math.Cos(math.Atan2(oy, ox) - axis)
 				if c > 0 {
 					rate["ocellar&"+side[s]] += w.lightGain * o.S * c / (1 + sq(d/o.R))
 				}
@@ -448,18 +492,24 @@ func (w *World) tick(dt float64) {
 					o.Channel = "ORN_DM1"
 				}
 				o.R = math.Max(o.R, 1)
-				d := math.Hypot(o.X-ax, o.Y-ay)
+				d := math.Hypot(w.dxy(ax, ay, o.X, o.Y))
 				rate[o.Channel+"&"+side[s]] += 150 * o.S * math.Exp(-sq(d)/(2*sq(o.R)))
 			}
 		}
 		// looming: how fast the wall ahead of each eye (30deg off midline) approaches
-		D := wallDist(fl.X, fl.Y, fl.H+sgn[s]*30*math.Pi/180, w.sc.W, w.sc.H)
+		D := w.lookAhead(fl.X, fl.Y, fl.H+sgn[s]*30*math.Pi/180)
 		if p := w.prevD[s]; p > 0 && D < 60 {
 			rate["LPLC2&"+side[s]] = w.loomGain * math.Max(0, (p-D)/dt) / D // ~ 1/time-to-contact
 		}
 		w.prevD[s] = D
-		// touch: this antenna is against a wall. The natural trigger for backing up.
-		if ax < 3 || ax > w.sc.W-3 || ay < 3 || ay > w.sc.H-3 {
+		// touch: this antenna is against something solid
+		touch := w.border() && (ax < 3 || ax > w.sc.W-3 || ay < 3 || ay > w.sc.H-3)
+		for _, wl := range w.sc.Walls {
+			if !touch && segDist(ax, ay, wl) < 3 {
+				touch = true
+			}
+		}
+		if touch {
 			rate["head_bristle&"+side[s]] = 120
 		}
 	}
@@ -473,7 +523,7 @@ func (w *World) tick(dt float64) {
 	}
 	// taste underfoot (+ reward dopamine for sugar: the model lacks the gut's reward signal)
 	for _, o := range w.sc.Objects {
-		if math.Hypot(o.X-fl.X, o.Y-fl.Y) > o.R {
+		if math.Hypot(w.dxy(fl.X, fl.Y, o.X, o.Y)) > o.R {
 			continue
 		}
 		switch o.Type {
@@ -539,21 +589,77 @@ func (w *World) tick(dt float64) {
 	w.broadcast("tick", map[string]any{"t": w.t, "fly": w.fly, "motor": w.motor, "sense": w.sense, "v": v})
 }
 
-// wallDist: distance from (x,y) along heading h to the arena boundary.
-func wallDist(x, y, h, W, H float64) float64 {
+// lookAhead: distance from (x,y) along heading h to the nearest solid thing —
+// the arena edge if it is closed, and any interior wall.
+func (w *World) lookAhead(x, y, h float64) float64 {
 	dx, dy := math.Cos(h), math.Sin(h)
 	d := math.Inf(1)
-	if dx > 1e-9 {
-		d = math.Min(d, (W-x)/dx)
-	} else if dx < -1e-9 {
-		d = math.Min(d, -x/dx)
+	if w.border() {
+		if dx > 1e-9 {
+			d = math.Min(d, (w.sc.W-x)/dx)
+		} else if dx < -1e-9 {
+			d = math.Min(d, -x/dx)
+		}
+		if dy > 1e-9 {
+			d = math.Min(d, (w.sc.H-y)/dy)
+		} else if dy < -1e-9 {
+			d = math.Min(d, -y/dy)
+		}
 	}
-	if dy > 1e-9 {
-		d = math.Min(d, (H-y)/dy)
-	} else if dy < -1e-9 {
-		d = math.Min(d, -y/dy)
+	for _, wl := range w.sc.Walls {
+		// ray (x,y)+t(dx,dy) against segment wl, t > 0
+		ex, ey := wl.X2-wl.X1, wl.Y2-wl.Y1
+		den := dx*ey - dy*ex
+		if math.Abs(den) < 1e-12 {
+			continue
+		}
+		rx, ry := wl.X1-x, wl.Y1-y
+		t := (rx*ey - ry*ex) / den
+		u := (rx*dy - ry*dx) / den
+		if t > 0 && u >= 0 && u <= 1 {
+			d = math.Min(d, t)
+		}
 	}
 	return math.Max(d, 0.1)
+}
+
+// crosses reports whether the step a->b passes through an interior wall.
+func (w *World) crosses(ax, ay, bx, by float64) bool {
+	for _, wl := range w.sc.Walls {
+		if segSeg(ax, ay, bx, by, wl.X1, wl.Y1, wl.X2, wl.Y2) {
+			return true
+		}
+	}
+	return false
+}
+
+func orient(ax, ay, bx, by, px, py float64) float64 {
+	return (bx-ax)*(py-ay) - (by-ay)*(px-ax)
+}
+
+func segSeg(ax, ay, bx, by, cx, cy, dx, dy float64) bool {
+	d1, d2 := orient(cx, cy, dx, dy, ax, ay), orient(cx, cy, dx, dy, bx, by)
+	d3, d4 := orient(ax, ay, bx, by, cx, cy), orient(ax, ay, bx, by, dx, dy)
+	return d1*d2 < 0 && d3*d4 < 0
+}
+
+// segDist: distance from a point to a wall segment.
+func segDist(px, py float64, wl Wall) float64 {
+	ex, ey := wl.X2-wl.X1, wl.Y2-wl.Y1
+	l2 := ex*ex + ey*ey
+	if l2 < 1e-12 {
+		return math.Hypot(px-wl.X1, py-wl.Y1)
+	}
+	t := clamp(((px-wl.X1)*ex+(py-wl.Y1)*ey)/l2, 0, 1)
+	return math.Hypot(px-(wl.X1+t*ex), py-(wl.Y1+t*ey))
+}
+
+func wrap(x, n float64) float64 {
+	x = math.Mod(x, n)
+	if x < 0 {
+		x += n
+	}
+	return x
 }
 
 func (w *World) broadcast(event string, v any) {
