@@ -36,6 +36,7 @@
   <button data-add="sugar">3 sugar</button> <button data-add="bitter">4 bitter</button>
   &nbsp;| <button id="wall">W draw wall</button>
   <label style="margin-left:6px"><input type="checkbox" id="border" checked> border walls</label>
+  <label style="margin-left:6px"><input type="checkbox" id="consume" checked> eat sugar</label>
   &nbsp;| <button id="save">S save</button> <button id="clear">C clear trail</button> <button id="svg">E export svg</button>
   <span id="msg"></span>
 </div>
@@ -48,7 +49,8 @@
   <div class="hint">click a name to fire it for 300 ms</div>
   <h3>thresholds (spikes / window)</h3><div id="thresh"></div>
   <h3>body</h3><div id="body"></div>
-  <div class="hint">flee_speed: + sprints forward, &minus; retreats. &times; walking speed</div>
+  <div class="hint">flee_speed: + sprints forward, &minus; retreats. &times; walking speed<br>
+  eat_shrink: mm of sugar eaten per spike over threshold</div>
   <h3>brain command</h3>
   <input id="cmd" placeholder="mem / upstream MDN / save f.mem" style="width:210px;font:inherit;background:#222;color:#ddd;border:1px solid #444">
   <div class="hint">enter sends it · answers appear in the terminal</div>
@@ -101,6 +103,7 @@ es.addEventListener('scene', e => {
     if (sel) sel = scene.objects.find(o => o.id === sel.id) || null;
     if (!scene.walls) scene.walls = [];
     document.getElementById('border').checked = scene.border !== false;
+    document.getElementById('consume').checked = scene.consume !== false;
     layout(); showProps(); renderPanels();
   }
 });
@@ -274,6 +277,7 @@ function setWallMode(on) {
 }
 wallBtn.onclick = () => setWallMode(!wallMode);
 document.getElementById('border').onchange = e => { scene.border = e.target.checked; push(); };
+document.getElementById('consume').onchange = e => { scene.consume = e.target.checked; push(); };
 const cmd = document.getElementById('cmd');
 cmd.onkeydown = e => {
   e.stopPropagation();                               // digits and letters, not hotkeys

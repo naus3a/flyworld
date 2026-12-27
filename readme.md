@@ -30,6 +30,7 @@ flybrain is looked up next to the flyworld executable, then in a sibling checkou
 - **Mouse wheel** over an object changes its radius; **shift-wheel** changes its strength.
 - **Drag the fly** to place it; **wheel over the fly** rotates it.
 - **Draw walls**: press `W` (or the toolbar button) for wall mode, then drag to draw a line wall. Shift-drag snaps it horizontal or vertical. Click a wall to select it, `Del` to remove it, `Esc` to leave wall mode. Walls are saved with the scene.
+- **Eat sugar** checkbox: on, a sugar patch is finite. While the fly is standing on one and eating above its threshold, the patch shrinks by `eat_shrink` mm per spike over threshold, and disappears when it reaches zero. Off, sugar is endless.
 - **Border walls** checkbox: on, the arena edges are solid. Off, the world is a **torus** — walk off the right edge and come back on the left, off the top and back at the bottom. The arena outline is drawn dashed when it is open, and the trail breaks rather than streaking across the seam.
 - **Brain command box**: send any flybrain command (`mem`, `upstream MDN`, `stim bitter 100`, `save f.mem`). Answers go to flyworld's terminal, not the browser.
 - Keys: `1` lamp, `2` odor, `3` sugar, `4` bitter (added at the cursor), `D` duplicate selected, `Del` delete, `S` save scene, `C` clear trail, `E` export SVG.
@@ -51,8 +52,22 @@ Scenes are JSON (`-scene`, default `scene.json`), plain enough to diff in git.
 | Something solid approaching each eye | `LPLC2&left`, `LPLC2&right` | ∝ 1 / time-to-contact, within 60 mm, scaled by `-loom-gain`. Sees drawn walls and the arena edge when it is closed |
 | Antenna against something solid | `head_bristle&left`, `head_bristle&right` | Touch, against a drawn wall or a closed edge |
 | The fly's own turning | `\bHS[ENS]\b&right` when turning left, `&left` when turning right | Self-motion seen as optic flow |
-| Standing on sugar | `sugar/water` 100 Hz + `PAM` 50 Hz | The PAM part stands in for the gut's reward signal, which the model lacks |
+| Standing on sugar | `sugar/water` 100 Hz + `PAM` 50 Hz | The PAM part stands in for the gut's reward signal, which the model lacks. With **eat sugar** on, the patch is consumed as it feeds |
 | Standing on bitter | `bitter` 100 Hz | Drives punishment dopamine by itself |
+
+### Eating sugar away
+
+With **eat sugar** on (the default), standing on a sugar patch and eating above the `eat` threshold shrinks it:
+
+    radius -= (eat spikes - eat threshold) x eat_shrink
+
+At the default `eat_shrink` of 0.002 and a typical feeding rate, that is a couple of mm of radius per second of brain time, so a 15 mm patch lasts about seven seconds of fly time. At zero the patch is deleted and the fly has to go find another one.
+
+Three things to know:
+
+- **It shrinks the radius, not the area.** Think of a patch as a quantity of food and area would be the honest variable; radius is easier to tune, but a big patch depletes slowly at first and then quickly.
+- **It edits the scene.** The smaller radius is what `S` saves, and a patch eaten to nothing is gone from the file. Press `S` after a long run and the arena is permanently poorer.
+- **It removes the reward signal.** Sugar also drives `PAM`, so an exhausted patch means no more reward dopamine. Turn **eat sugar** off for conditioning runs where the reward has to stay available.
 
 ### Walls and wrapping
 
@@ -126,6 +141,7 @@ Whether left DNa02 really means "turn left" in this model is still unverified, a
 | `-adapt-tau` | 400 | Sensory adaptation time constant, ms (0 = off) |
 | `-adapt-tonic` | 0.2 | Fraction of a steady stimulus that survives adaptation (0 = pure change detector) |
 | `-eat-th`, `-back-th`, `-flee-th` | 20, 25, 15 | Spikes per window needed to stop, reverse, bolt |
+| `-eat-shrink` | 0.002 | mm of sugar radius per spike over the eat threshold; editable in the panel as `eat_shrink` |
 | `-flee-speed` | 3 | Body speed during an escape, in units of `-speed`; editable in the panel as `flee_speed` |
 | `-hold` | 250 | How long an escape or reversal persists, ms |
 | `-group name=sel` | | Override or add a motor readout group (repeatable) |
@@ -140,7 +156,7 @@ flybrain always runs with `-learn` here, so the mushroom body is plastic from th
 
     ./flyworld -memory fly.mem
 
-That loads `fly.mem` at startup if it exists, and writes it on `S` and on Ctrl-C. The file holds only the synapses that changed (`pre,post,ratio`), so it drops into a freshly booted brain. Without `-memory` the fly learns and forgets everything when you close it.
+That loads `fly.mem` at startup if it exists, and writes it on `S` and on Ctrl-C. (Ctrl-C reaches both processes; flyworld waits for the brain to finish writing before it exits, because quitting immediately breaks the brain's stdout pipe and it can be killed mid-save.) The file holds only the synapses that changed (`pre,post,ratio`), so it drops into a freshly booted brain. Without `-memory` the fly learns and forgets everything when you close it.
 
 Check what it has learned at any time with `mem` in the brain command box: the mushroom body output neurons whose input has changed most, as a percentage of naive. 100% is untouched.
 

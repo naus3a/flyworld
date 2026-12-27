@@ -66,6 +66,7 @@ type Scene struct {
 	Objects []Obj              `json:"objects"`
 	Walls   []Wall             `json:"walls,omitempty"`      // interior walls, drawn in the browser
 	Border  *bool              `json:"border,omitempty"`     // nil or true: arena edges are walls; false: the world wraps
+	Consume *bool              `json:"consume,omitempty"`    // nil or true: eating shrinks a sugar patch until it is gone
 	Thresh  map[string]int     `json:"thresholds,omitempty"` // per motor group, edited in the browser
 	Body    map[string]float64 `json:"body,omitempty"`       // body parameters, edited in the browser
 }
@@ -73,6 +74,9 @@ type Scene struct {
 // border reports whether the arena edges are solid. With no border the world is
 // a torus: walk off one side and come back on the other.
 func (w *World) border() bool { return w.sc.Border == nil || *w.sc.Border }
+
+// consume reports whether sugar is finite.
+func (w *World) consume() bool { return w.sc.Consume == nil || *w.sc.Consume }
 
 // dxy is the vector from a to b, taking the short way round when the world wraps.
 func (w *World) dxy(ax, ay, bx, by float64) (float64, float64) {
@@ -144,6 +148,7 @@ func main() {
 	thEat := flag.Int("eat-th", 20, "spikes per window of ingestion/proboscis motor before the fly stops to eat")
 	thBack := flag.Int("back-th", 25, "spikes per window of the back group before the fly reverses")
 	thFlee := flag.Int("flee-th", 15, "spikes per window of the flee group before the fly bolts")
+	eatShrink := flag.Float64("eat-shrink", 0.002, "mm of sugar radius eaten per spike per window above the eat threshold")
 	fleeSpeed := flag.Float64("flee-speed", 3, "body speed during an escape, in units of -speed: positive sprints forward, negative retreats")
 	hold := flag.Float64("hold", 250, "once escaping or backing up, keep doing it for this long, ms (actions are ballistic, not re-decided every window)")
 	adaptTau := flag.Float64("adapt-tau", 400, "sensory adaptation time constant, ms (0 = no adaptation)")
@@ -195,6 +200,9 @@ func main() {
 	}
 	if _, ok := w.sc.Body["flee_speed"]; !ok {
 		w.sc.Body["flee_speed"] = *fleeSpeed
+	}
+	if _, ok := w.sc.Body["eat_shrink"]; !ok {
+		w.sc.Body["eat_shrink"] = *eatShrink
 	}
 	w.fly = w.sc.Fly
 
@@ -276,7 +284,7 @@ func main() {
 				return
 			}
 			w.sc.W, w.sc.H, w.sc.Objects = sc.W, sc.H, sc.Objects
-			w.sc.Walls, w.sc.Border = sc.Walls, sc.Border
+			w.sc.Walls, w.sc.Border, w.sc.Consume = sc.Walls, sc.Border, sc.Consume
 			if sc.Thresh != nil {
 				w.sc.Thresh = sc.Thresh
 			}
@@ -532,6 +540,25 @@ func (w *World) tick(dt float64) {
 			rate["PAM"] += 50 * o.S
 		case "bitter":
 			rate["bitter"] += 100 * o.S
+		}
+	}
+
+	// eating a sugar patch uses it up
+	if over := m["eat"] - w.sc.Thresh["eat"]; w.consume() && over > 0 {
+		amt := float64(over) * w.sc.Body["eat_shrink"]
+		keep, ate := w.sc.Objects[:0], false
+		for _, o := range w.sc.Objects {
+			if o.Type == "sugar" && math.Hypot(w.dxy(fl.X, fl.Y, o.X, o.Y)) <= o.R {
+				o.R, ate = o.R-amt, true
+				if o.R <= 0 {
+					continue // finished it
+				}
+			}
+			keep = append(keep, o)
+		}
+		w.sc.Objects = keep
+		if ate {
+			w.broadcast("scene", w.sc)
 		}
 	}
 
