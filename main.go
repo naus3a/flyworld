@@ -24,11 +24,14 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
+	"time"
 )
 
 //go:embed index.html
@@ -245,6 +248,7 @@ func main() {
 	}
 	w.brain = stdin
 	w.memFile = *memory
+	start := time.Now()
 	go w.readBrain(stdout, float64(*window)/1000)
 
 	// web editor. index.html is embedded in the binary, but a copy on disk wins:
@@ -354,6 +358,28 @@ func main() {
 		w.mu.Unlock()
 		fmt.Fprintf(rw, "sent: %s", cmd)
 	})
+	// Ctrl-C: tell the brain to save what it has learned, and stay alive until it
+	// has. Exiting straight away breaks the brain's stdout pipe, and whether the
+	// brain finishes saving before SIGPIPE kills it is a coin toss.
+	if w.memFile != "" {
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+		go func() {
+			<-sig
+			w.mu.Lock()
+			fmt.Fprintf(w.brain, "save %s\n", w.memFile)
+			w.mu.Unlock()
+			for i := 0; i < 40; i++ { // up to 2 s, usually far less
+				time.Sleep(50 * time.Millisecond)
+				if st, err := os.Stat(w.memFile); err == nil && st.ModTime().After(start) {
+					break
+				}
+			}
+			log.Printf("saved %s", w.memFile)
+			os.Exit(0)
+		}()
+	}
+
 	log.Printf("flyworld editor: http://%s", *addr)
 	log.Fatal(http.ListenAndServe(*addr, nil))
 }
