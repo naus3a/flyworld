@@ -24,6 +24,14 @@
   .trow input { width: 56px; font: inherit; background: #222; color: #ddd; border: 1px solid #444; text-align: right; }
   #motor { margin-bottom: 4px; }
   .hint { color: #666; margin-top: 4px; line-height: 1.4; }
+  #vbar { position: relative; height: 12px; background: #262626; margin: 2px 0 8px; }
+  #vfill { position: absolute; top: 0; height: 12px; }
+  #vmid { position: absolute; left: 50%; top: -2px; width: 1px; height: 16px; background: #666; }
+  .vlabel { display: flex; justify-content: space-between; color: #888; }
+  #vbar { cursor: pointer; }
+  .dev { position: relative; flex: 1; height: 6px; background: #262626; }
+  .dev div { position: absolute; top: 0; height: 6px; }
+  .dev .mid { left: 50%; width: 1px; height: 6px; background: #555; }
   .barbg { flex: 1; height: 6px; background: #262626; }
   .barfg { height: 6px; background: #7ab; }
   canvas { position: fixed; top: 34px; left: 0; }
@@ -45,6 +53,10 @@
   <div id="t">waiting for brain…</div>
   <h3>selected</h3><div id="props">nothing (click an object)</div>
   <h3>senses (Hz → brain)</h3><div id="sense"></div>
+  <h3>internal state</h3>
+  <div id="valence"></div><div id="state"></div>
+  <div class="hint">bars show deviation from a slow baseline, numbers are absolute Hz<br>click the valence bar to re-zero</div>
+
   <h3>motor (spikes / window)</h3><div id="motor"></div>
   <div class="hint">click a name to fire it for 300 ms</div>
   <h3>thresholds (spikes / window)</h3><div id="thresh"></div>
@@ -113,7 +125,7 @@ es.addEventListener('tick', e => {
   trail.push([fly.x, fly.y]); if (trail.length > 50000) trail.shift();
   document.getElementById('t').textContent = 'brain time ' + (d.t / 1000).toFixed(1) + ' s' +
     (d.v !== undefined ? '   v=' + (d.v > 0 ? '+' : '') + d.v.toFixed(0) : '');
-  bars('sense', d.sense, 150); motorPanel(d.motor);
+  bars('sense', d.sense, 150); motorPanel(d.motor); statePanel(d);
 });
 
 function bars(id, obj, max) {
@@ -122,13 +134,47 @@ function bars(id, obj, max) {
     `<div class="barbg"><div class="barfg" style="width:${Math.min(100, 100 * obj[n] / max)}%"></div></div></div>`).join('');
 }
 
+// Internal state: dopamine, octopamine and the mushroom body's learned valence.
+// Shown as per-neuron Hz so a 307-neuron group and a 16-neuron one compare, and
+// as one signed bar: reward pulling right, punishment pulling left.
+// These circuits have a high resting level under ordinary sensory drive — PPL1
+// answers to odours and light, not only to punishment — so an absolute bar sits
+// pinned and tells you nothing. Bars show deviation from a slow baseline, the
+// same trick as sensory adaptation: what changed, not what the level is.
+const STATE = ['reward', 'punish', 'arousal', 'avoid'];
+const BASE_TAU = 20000;                                // ms for the baseline to follow a new level
+let sbase = {};
+function statePanel(d) {
+  const dt = (d.dt || 0.05) * 1000, a = Math.min(1, dt / BASE_TAU);
+  const hz = n => { const k = (d.size || {})[n] || 0; return k ? (d.motor[n] || 0) / (k * (d.dt || 0.05)) : 0; };
+  const dev = {}, now = {};
+  for (const n of STATE) {
+    now[n] = hz(n);
+    if (sbase[n] === undefined) sbase[n] = now[n];
+    dev[n] = now[n] - sbase[n];
+    sbase[n] += (now[n] - sbase[n]) * a;
+  }
+  const v = Math.max(-1, Math.min(1, (dev.reward - dev.punish) / 20));
+  const w = Math.abs(v) * 50, left = v < 0 ? 50 - w : 50;
+  document.getElementById('valence').innerHTML =
+    `<div class="vlabel"><span>aversive</span><span>${v >= 0 ? '+' : ''}${v.toFixed(2)}</span><span>appetitive</span></div>` +
+    `<div id="vbar" title="click to re-zero"><div id="vfill" style="left:${left}%;width:${w}%;background:${v < 0 ? '#ff5a4a' : '#4fd16b'}"></div><div id="vmid"></div></div>`;
+  document.getElementById('vbar').onclick = () => sbase = {};
+  const col = { punish: '#ff5a4a', reward: '#4fd16b' };
+  document.getElementById('state').innerHTML = STATE.map(n => {
+    const x = Math.max(-1, Math.min(1, dev[n] / 20)), bw = Math.abs(x) * 50;
+    return `<div class="row"><span title="${n}">${n}</span><span>${now[n].toFixed(0)} Hz</span>` +
+      `<div class="dev"><div style="left:${x < 0 ? 50 - bw : 50}%;width:${bw}%;background:${col[n] || '#7ab'}"></div><div class="mid"></div></div></div>`;
+  }).join('');
+}
+
 // Motor groups: click the name to fire one by hand, edit the box to change its
 // threshold. Thresholds live in the scene, so S saves them with everything else.
 const FORCE_MS = 300;
 function motorPanel(motor) {
   const th = scene.thresholds || (scene.thresholds = {});
   const el = document.getElementById('motor');
-  el.innerHTML = Object.keys(motor).sort().map(n => {
+  el.innerHTML = Object.keys(motor).filter(n => !STATE.includes(n)).sort().map(n => {
     const t = th[n], fired = t !== undefined && motor[n] >= t;
     const scale = t !== undefined ? t : 10;
     return `<div class="row click ${fired ? 'fired' : ''}" data-g="${n}">` +

@@ -108,7 +108,12 @@ var groups = [][2]string{
 	{"back", "DNg15"}, // the strongest head-touch descending output in this connectome
 
 	{"flee", "DNp01"},
-	{"eat", "ingestion_motor|proboscis_motor"}, // keep last: it closes a window
+	{"eat", "ingestion_motor|proboscis_motor"},
+	// Internal state, shown separately in the panel. Not used by the body.
+	{"reward", `\bPAM`},     // reward dopamine
+	{"punish", `PPL1|PPL2`}, // punishment dopamine
+	{"arousal", `\bOA-`},    // octopamine: arousal / invigoration
+	{"avoid", `\bMBON`},     // mushroom body output: learned valence
 }
 
 type World struct {
@@ -119,6 +124,7 @@ type World struct {
 	omega   float64    // current turn rate, rad/s
 	prevD   [2]float64 // wall distance per eye last tick (looming)
 	motor   map[string]int
+	gsize   map[string]int // neurons per watch group, parsed from the brain's log
 	sense   map[string]int // rate currently applied per selector
 	brain   io.Writer
 	memFile string
@@ -161,7 +167,7 @@ func main() {
 	logTick := flag.Bool("log", false, "print each tick: time, position, motor counts, non-zero senses")
 	flag.Parse()
 
-	w := &World{motor: map[string]int{}, sense: map[string]int{}, base: map[string]float64{},
+	w := &World{motor: map[string]int{}, gsize: map[string]int{}, sense: map[string]int{}, base: map[string]float64{},
 		force: map[string]*forced{}, clients: map[chan []byte]bool{},
 		speed: *speed, turnGain: *turnGain, turnSign: *turnSign, wander: *wander,
 		loomGain: *loomGain, lightGain: *lightGain,
@@ -230,8 +236,16 @@ func main() {
 	go func() { // pass brain logs through, minus the per-tick stim echoes
 		sc := bufio.NewScanner(stderr)
 		for sc.Scan() {
-			if !strings.HasPrefix(sc.Text(), "# stim ->") {
-				fmt.Fprintln(os.Stderr, sc.Text())
+			line := sc.Text()
+			var name string
+			var n int
+			if _, err := fmt.Sscanf(line, "# watch %s -> %d neurons", &name, &n); err == nil {
+				w.mu.Lock()
+				w.gsize[name] = n // needed to turn spike counts into per-neuron rates
+				w.mu.Unlock()
+			}
+			if !strings.HasPrefix(line, "# stim ->") {
+				fmt.Fprintln(os.Stderr, line)
 			}
 		}
 	}()
@@ -640,7 +654,8 @@ func (w *World) tick(dt float64) {
 		}
 		fmt.Fprintln(os.Stderr, b.String())
 	}
-	w.broadcast("tick", map[string]any{"t": w.t, "fly": w.fly, "motor": w.motor, "sense": w.sense, "v": v})
+	w.broadcast("tick", map[string]any{"t": w.t, "fly": w.fly, "motor": w.motor,
+		"sense": w.sense, "v": v, "size": w.gsize, "dt": dt})
 }
 
 // lookAhead: distance from (x,y) along heading h to the nearest solid thing —

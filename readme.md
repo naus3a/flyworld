@@ -32,6 +32,7 @@ flybrain is looked up next to the flyworld executable, then in a sibling checkou
 - **Draw walls**: press `W` (or the toolbar button) for wall mode, then drag to draw a line wall. Shift-drag snaps it horizontal or vertical. Click a wall to select it, `Del` to remove it, `Esc` to leave wall mode. Walls are saved with the scene.
 - **Eat sugar** checkbox: on, a sugar patch is finite. While the fly is standing on one and eating above its threshold, the patch shrinks by `eat_shrink` mm per spike over threshold, and disappears when it reaches zero. Off, sugar is endless.
 - **Border walls** checkbox: on, the arena edges are solid. Off, the world is a **torus** — walk off the right edge and come back on the left, off the top and back at the bottom. The arena outline is drawn dashed when it is open, and the trail breaks rather than streaking across the seam.
+- **Internal state** panel: `reward` (PAM dopamine), `punish` (PPL1/PPL2 dopamine), `arousal` (octopamine, `OA-`) and `avoid` (all MBONs). Numbers are per-neuron firing rates, so a 307-neuron group and a 24-neuron one compare. Bars show **deviation from a slow baseline**, and so does the valence bar — click it to re-zero. See below for why.
 - **Brain command box**: send any flybrain command (`mem`, `upstream MDN`, `stim bitter 100`, `save f.mem`). Answers go to flyworld's terminal, not the browser.
 - Keys: `1` lamp, `2` odor, `3` sugar, `4` bitter (added at the cursor), `D` duplicate selected, `Del` delete, `S` save scene, `C` clear trail, `E` export SVG.
 - Click an object to edit its numbers in the side panel; for odors, `channel` is the ORN type it excites (default `ORN_DM1`).
@@ -54,6 +55,27 @@ Scenes are JSON (`-scene`, default `scene.json`), plain enough to diff in git.
 | The fly's own turning | `\bHS[ENS]\b&right` when turning left, `&left` when turning right | Self-motion seen as optic flow |
 | Standing on sugar | `sugar/water` 100 Hz + `PAM` 50 Hz | The PAM part stands in for the gut's reward signal, which the model lacks. With **eat sugar** on, the patch is consumed as it feeds |
 | Standing on bitter | `bitter` 100 Hz | Drives punishment dopamine by itself |
+
+### Reading the fly's internal state
+
+The panel reports four circuits that carry something like valence:
+
+| Group | Neurons | What it is |
+|---|---|---|
+| `reward` | 307 `PAM` | Reward dopamine. Fires for sugar, and writes appetitive memories |
+| `punish` | 24 `PPL1`/`PPL2` | Punishment dopamine. Driven by bitter through the fly's own wiring |
+| `arousal` | 43 `OA-` | Octopamine, the insect equivalent of noradrenaline: vigour and arousal |
+| `avoid` | 96 `MBON` | Mushroom body output — the learned valence the fly has built up |
+
+**These circuits are not quiet at rest, so the bars are relative, not absolute.** Measured on the real connectome: a brain with nothing stimulated gives `PPL1|PPL2` exactly 0 spikes, but 120 Hz of plain light alone drives it to ~7 Hz per neuron, and a world with an odour source drives it far harder. `upstream PPL1|PPL2` shows why — its strongest inputs include `DPM` and `APL` (mushroom body modulatory neurons) and several `ALPN` olfactory projection neurons. PPL1 answers to odours, light and novelty, not only to punishment. The "punishment" name comes from its role in aversive conditioning, not from it being silent otherwise.
+
+So an absolute bar sits pinned red and tells you nothing. Each bar instead shows the deviation from a baseline that follows the signal over about 20 seconds — the same trick as sensory adaptation, for the same reason. A steady level reads neutral; a change swings the bar. The number beside each bar is still the absolute rate. Click the valence bar to re-zero all baselines, for instance right before putting the fly into a bitter patch.
+
+The trade-off is that a *sustained* state fades back to neutral after half a minute or so. If you want "where is she right now" rather than "what just happened", read the Hz numbers.
+
+**And `reward` is partly flyworld's own doing:** the world injects `PAM` at 50 Hz whenever the fly stands on sugar, because the model has no gut to produce a real reward signal. So an appetitive reading on a sugar patch is partly a reflection of our own stimulation. `punish` has no such shortcut — bitter reaches PPL1 through the connectome — so a negative reading is entirely the fly's own circuitry.
+
+And the obvious: these are circuit activities that *carry* valence information, not feelings. A fly with `punish` at 150 Hz is a fly whose punishment-teaching neurons are firing, which is a fact about dopamine, not about suffering.
 
 ### Eating sugar away
 
